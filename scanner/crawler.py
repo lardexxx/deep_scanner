@@ -4,8 +4,8 @@ Handles dynamic content, form extraction, robots.txt, and duplicate detection
 """
 
 import asyncio
-import re
-from urllib.parse import urlparse, urljoin, urlunparse
+import hashlib
+from urllib.parse import urlparse, urljoin
 from typing import Set, List, Dict, Any, Optional, Tuple
 from datetime import datetime
 
@@ -13,9 +13,142 @@ from bs4 import BeautifulSoup
 from playwright.async_api import Page, Error as PlaywrightError
 
 from scanner.browser_manager import BrowserManager
+from scanner.form_classifier import classify_form_field
+from scanner.models import FormField, FormInfo, FormSubmitter
 from scanner.utils import normalize_url, is_same_domain, extract_domain, clean_url
 import logging
 from scanner.config import Config
+
+
+FORM_DISCOVERY_SCRIPT = r"""
+() => {
+    const cssPath = (element) => {
+        if (!element || element.nodeType !== Node.ELEMENT_NODE) return "";
+        if (element.id) return `#${CSS.escape(element.id)}`;
+
+        const parts = [];
+        let current = element;
+        while (
+            current &&
+            current.nodeType === Node.ELEMENT_NODE &&
+            current !== document.documentElement
+        ) {
+            let part = current.nodeName.toLowerCase();
+            if (current.id) {
+                part += `#${CSS.escape(current.id)}`;
+                parts.unshift(part);
+                break;
+            }
+
+            const parent = current.parentElement;
+            if (parent) {
+                const sameTagSiblings = Array.from(parent.children)
+                    .filter((child) => child.nodeName === current.nodeName);
+                if (sameTagSiblings.length > 1) {
+                    part += `:nth-of-type(${sameTagSiblings.indexOf(current) + 1})`;
+                }
+            }
+
+            parts.unshift(part);
+            current = parent;
+        }
+
+        return parts.join(" > ");
+    };
+
+    const normalizedType = (element) => {
+        const tag = element.tagName.toLowerCase();
+        if (tag === "textarea") return "textarea";
+        if (tag === "select") return "select";
+        return (element.getAttribute("type") || element.type || "text").toLowerCase();
+    };
+
+    const resolveUrl = (value, fallback) => {
+        try {
+            return new URL(value || fallback, document.baseURI).href;
+        } catch (e) {
+            return fallback;
+        }
+    };
+
+    const isSubmitter = (element) => {
+        const tag = element.tagName.toLowerCase();
+        const type = normalizedType(element);
+        return (tag === "button" && (type === "submit" || type === "")) ||
+            (tag === "input" && (type === "submit" || type === "image"));
+    };
+
+    const isDataField = (element) => {
+        const tag = element.tagName.toLowerCase();
+        const type = normalizedType(element);
+
+        if (!["input", "textarea", "select"].includes(tag)) return false;
+        if (["button", "reset", "submit", "image"].includes(type)) return false;
+        return true;
+    };
+
+    return Array.from(document.forms).map((form, formIndex) => {
+        const elements = Array.from(form.elements);
+
+        const fields = elements
+            .filter(isDataField)
+            .map((element) => {
+                const tag = element.tagName.toLowerCase();
+                const options = tag === "select"
+                    ? Array.from(element.options).map((option) => option.value || option.text)
+                    : [];
+                const selectedOptions = tag === "select"
+                    ? Array.from(element.selectedOptions).map((option) => option.value || option.text)
+                    : [];
+
+                return {
+                    name: element.name || "",
+                    tag,
+                    type: normalizedType(element),
+                    value: element.value || "",
+                    selector: cssPath(element),
+                    options,
+                    selected_options: selectedOptions,
+                    disabled: !!element.disabled,
+                    readonly: "readOnly" in element ? !!element.readOnly : false,
+                    required: !!element.required,
+                    checked: "checked" in element ? !!element.checked : false,
+                    multiple: !!element.multiple
+                };
+            });
+
+        const submitters = elements
+            .filter(isSubmitter)
+            .map((element) => ({
+                name: element.name || "",
+                value: element.value || "",
+                type: normalizedType(element) || "submit",
+                selector: cssPath(element),
+                text: element.innerText || element.value || "",
+                formaction: element.hasAttribute("formaction")
+                    ? resolveUrl(element.getAttribute("formaction"), window.location.href)
+                    : null,
+                formmethod: element.getAttribute("formmethod"),
+                formenctype: element.getAttribute("formenctype"),
+                disabled: !!element.disabled
+            }));
+
+        return {
+            page_url: window.location.href,
+            frame_url: window.location.href,
+            selector: cssPath(form),
+            form_index: formIndex,
+            id: form.id || "",
+            name: form.getAttribute("name") || "",
+            action: resolveUrl(form.getAttribute("action"), window.location.href),
+            method: (form.getAttribute("method") || "get").toLowerCase(),
+            enctype: form.getAttribute("enctype") || "application/x-www-form-urlencoded",
+            fields,
+            submitters
+        };
+    });
+}
+"""
 
 
 class Crawler:
@@ -50,12 +183,13 @@ class Crawler:
         self.queue: Optional[asyncio.Queue] = None #общая очередь url на обход
         self.queued_urls: Set[str] = set() # поставлены в очередь, но не завершены
         self.pages: List[Dict[str, Any]] = []  # Store page metadata
-        self.forms: List[Dict[str, Any]] = []
+        self.forms: List[FormInfo] = []
+        self._forms_by_fingerprint: Dict[str, FormInfo] = {}
         self.disallowed_paths: Set[str] = set()
         self._state_lock: Optional[asyncio.Lock] = None
         self.logger = logging.getLogger(__name__)
 
-    async def crawl(self) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    async def crawl(self) -> Tuple[List[Dict[str, Any]], List[FormInfo]]:
         """
         Start crawling from base URL
 
@@ -131,7 +265,7 @@ class Crawler:
 
     async def _crawl_page(self, url: str, depth: int):
         """Crawl a single page and extract links and forms"""
-        page = await self.browser.new_page()
+        page = await self.browser.new_scan_page()
         start_time = datetime.now()
 
         try:
@@ -156,7 +290,7 @@ class Crawler:
             self.visited_urls.add(url)
 
             # Extract forms
-            await self._extract_forms(soup, url, page)
+            await self._extract_forms(url, page)
 
             # Extract links for further crawling
             if depth < self.max_depth:
@@ -169,88 +303,134 @@ class Crawler:
         finally:
             await self.browser.close_page(page)
 
-    async def _extract_forms(self, soup: BeautifulSoup, page_url: str, page: Page):
-        """Extract all forms from the page with their inputs"""
-        for form_index, form in enumerate(soup.find_all('form')):
-            form_info = self._parse_form_element(form, page_url)
+    async def _extract_forms(self, page_url: str, page: Page):
+        """Extract browser-native form models from every frame on the page."""
+        raw_forms: List[Dict[str, Any]] = []
+
+        for frame in page.frames:
+            try:
+                frame_forms = await frame.evaluate(FORM_DISCOVERY_SCRIPT)
+                if frame_forms:
+                    raw_forms.extend(frame_forms)
+            except PlaywrightError as e:
+                self.logger.debug(f"Failed to extract forms from frame {frame.url}: {e}")
+            except Exception as e:
+                self.logger.debug(f"Unexpected form extraction error in frame {frame.url}: {e}")
+
+        for raw_form in raw_forms:
+            form_info = self._build_form_info(raw_form, page_url)
             if not form_info:
                 continue
 
-            # Try to get dynamic form action from JS (if action is empty)
-            if not form_info['action']:
-                # Use Playwright to get the actual form action from DOM
-                try:
-                    js_action = await page.evaluate('''
-                        (index) => {
-                            const form = document.forms[index];
-                            if (form && form.action) return form.action;
-                            return null;
-                        }
-                    ''', form_index)
-                    if js_action:
-                        form_info['action'] = js_action
-                except:
-                    pass
+            existing = self._forms_by_fingerprint.get(form_info.fingerprint)
+            if existing:
+                if page_url not in existing.occurrences:
+                    existing.occurrences.append(page_url)
+                self.logger.debug(
+                    f"Duplicate form skipped: {form_info.method.upper()} {form_info.action} "
+                    f"fingerprint={form_info.fingerprint}"
+                )
+                continue
 
-            # Default to current URL if still empty
-            if not form_info['action']:
-                form_info['action'] = page_url
-
-            # Extract hidden inputs (csrf tokens etc)
-            hidden_inputs = []
-            for inp in form.find_all('input', type='hidden'):
-                name = inp.get('name')
-                value = inp.get('value', '')
-                if name:
-                    hidden_inputs.append({'name': name, 'value': value})
-            form_info['hidden_inputs'] = hidden_inputs
-
+            self._forms_by_fingerprint[form_info.fingerprint] = form_info
             self.forms.append(form_info)
+
             self.logger.debug(
-                f"Found form: action={form_info['action']}, method={form_info['method']}, fields={len(form_info['inputs'])}")
+                f"Found form: {form_info.method.upper()} {form_info.action} "
+                f"selector={form_info.selector} fields={len(form_info.fields)} "
+                f"primary={len(form_info.xss_primary_fields)} "
+                f"secondary={len(form_info.xss_secondary_fields)} "
+                f"hidden={len(form_info.hidden_fields)} "
+                f"submitters={len(form_info.submitters)}"
+            )
 
-    def _parse_form_element(self, form, page_url: str) -> Optional[Dict[str, Any]]:
-        """Parse a BeautifulSoup form element into a dictionary"""
-        action = form.get('action', '')
-        if action:
-            action = urljoin(page_url, action)
-
-        method = form.get('method', 'get').lower()
-        enctype = form.get('enctype', 'application/x-www-form-urlencoded')
-
-        inputs = []
-        for field in form.find_all(['input', 'textarea', 'select']):
-            name = field.get('name')
+    def _build_form_info(self, raw_form: Dict[str, Any], page_url: str) -> Optional[FormInfo]:
+        fields = []
+        for raw_field in raw_form.get("fields", []):
+            name = self._safe_str(raw_field.get("name"))
             if not name:
                 continue
 
-            field_type = field.get('type', 'text')
-            field_value = field.get('value', '')
+            field = FormField(
+                name=name,
+                tag=self._safe_str(raw_field.get("tag")).lower(),
+                type=self._safe_str(raw_field.get("type")).lower() or "text",
+                value=self._safe_str(raw_field.get("value")),
+                selector=self._safe_str(raw_field.get("selector")),
+                options=[self._safe_str(option) for option in raw_field.get("options", [])],
+                selected_options=[self._safe_str(option) for option in raw_field.get("selected_options", [])],
+                disabled=bool(raw_field.get("disabled")),
+                readonly=bool(raw_field.get("readonly")),
+                required=bool(raw_field.get("required")),
+                checked=bool(raw_field.get("checked")),
+                multiple=bool(raw_field.get("multiple")),
+            )
+            fields.append(classify_form_field(field))
 
-            # For select, get possible options
-            options = []
-            if field.name == 'select':
-                for option in field.find_all('option'):
-                    opt_value = option.get('value', option.text.strip())
-                    options.append(opt_value)
+        submitters = []
+        for raw_submitter in raw_form.get("submitters", []):
+            submitters.append(FormSubmitter(
+                name=self._safe_str(raw_submitter.get("name")),
+                value=self._safe_str(raw_submitter.get("value")),
+                type=self._safe_str(raw_submitter.get("type")).lower() or "submit",
+                selector=self._safe_str(raw_submitter.get("selector")),
+                text=self._safe_str(raw_submitter.get("text")),
+                formaction=self._optional_str(raw_submitter.get("formaction")),
+                formmethod=self._optional_str(raw_submitter.get("formmethod")),
+                formenctype=self._optional_str(raw_submitter.get("formenctype")),
+                disabled=bool(raw_submitter.get("disabled")),
+            ))
 
-            inputs.append({
-                'name': name,
-                'type': field_type,
-                'value': field_value,
-                'options': options if options else None
-            })
-
-        if not inputs:
+        if not fields and not submitters:
             return None
 
-        return {
-            'action': action,
-            'method': method,
-            'enctype': enctype,
-            'inputs': inputs,
-            'original_page': page_url
-        }
+        action = self._safe_str(raw_form.get("action")) or page_url
+        method = self._safe_str(raw_form.get("method")).lower() or "get"
+        enctype = self._safe_str(raw_form.get("enctype")) or "application/x-www-form-urlencoded"
+        frame_url = self._safe_str(raw_form.get("frame_url")) or page_url
+        selector = self._safe_str(raw_form.get("selector"))
+
+        fingerprint = self._fingerprint_form(action, method, enctype, fields, submitters)
+        return FormInfo(
+            page_url=page_url,
+            frame_url=frame_url,
+            selector=selector,
+            form_index=int(raw_form.get("form_index", 0)),
+            id=self._safe_str(raw_form.get("id")),
+            name=self._safe_str(raw_form.get("name")),
+            action=action,
+            method=method,
+            enctype=enctype,
+            fields=fields,
+            submitters=submitters,
+            fingerprint=fingerprint,
+            occurrences=[page_url],
+        )
+
+    def _fingerprint_form(self, action: str, method: str, enctype: str,
+                          fields: List[FormField], submitters: List[FormSubmitter]) -> str:
+        parsed_action = urlparse(action)
+        action_key = f"{parsed_action.scheme}://{parsed_action.netloc}{parsed_action.path}?{parsed_action.query}"
+        field_key = ",".join(sorted(f"{field.name}:{field.tag}:{field.type}" for field in fields))
+        submitter_key = ",".join(sorted(
+            f"{submitter.name}:{submitter.type}:{submitter.formmethod or ''}:{submitter.formaction or ''}"
+            for submitter in submitters
+        ))
+        raw = "|".join([method, enctype, action_key, field_key, submitter_key])
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _safe_str(value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value)
+
+    @staticmethod
+    def _optional_str(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        value = str(value)
+        return value or None
 
     async def _extract_links(self, soup: BeautifulSoup, current_url: str, next_depth: int, page: Page):
         """Extract all links from page and add to queue"""
@@ -293,14 +473,14 @@ class Crawler:
         except:
             pass
 
-        # Add to queue
-        for link in links:
+        # Add to queue in deterministic order; this matters when max_pages limits the crawl.
+        for link in sorted(links):
             await self._enqueue_url(link, next_depth)
 
     async def _parse_robots_txt(self):
         """Parse robots.txt to get disallowed paths"""
         robots_url = urljoin(self.base_url, '/robots.txt')
-        page = await self.browser.new_page()
+        page = await self.browser.new_scan_page()
         try:
             response = await page.goto(robots_url, timeout=5000)
             if response and response.status == 200:

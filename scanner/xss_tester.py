@@ -1,120 +1,671 @@
 """
-XSS Vulnerability Tester
-Uses Playwright for DOM interaction, dialog detection, and mutation observer
-Supports reflected, stored, and DOM-based XSS detection
+XSS vulnerability tester.
+
+The tester keeps one public XSSTester facade, but separates reflected, stored,
+and DOM-based checks internally because each class of XSS has different data
+sources and confirmation rules.
 """
 
-import asyncio
-import re
-import hashlib
-from typing import List, Dict, Any, Optional, Set
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+import json
+from time import perf_counter
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse, quote
 
-from playwright.async_api import Page, Dialog, Error as PlaywrightError
-from bs4 import BeautifulSoup
+from playwright.async_api import (
+    Dialog,
+    Error as PlaywrightError,
+    Frame,
+    Page,
+    TimeoutError as PlaywrightTimeoutError,
+)
 
 from scanner.browser_manager import BrowserManager
-from scanner.utils import extract_parameters_from_url, normalize_url
+from scanner.models import FormField, FormInfo, FormSubmitter
 import logging
 
 
+DOM_SINK_INSTRUMENTATION = r"""
+() => {
+    if (window.__xssInstrumentationInstalled) return;
+    window.__xssInstrumentationInstalled = true;
+    window.__xssHits = [];
+    window.__xssSinkHits = [];
+    window.__xssExpectedPayload = "";
+
+    const recordSink = (sink, value) => {
+        const payload = window.__xssExpectedPayload || "";
+        const text = String(value ?? "");
+        if (payload && text.includes(payload)) {
+            window.__xssSinkHits.push({ sink, value: text.slice(0, 500) });
+        }
+    };
+
+    const patchSetter = (proto, property, sinkName) => {
+        const descriptor = Object.getOwnPropertyDescriptor(proto, property);
+        if (!descriptor || !descriptor.set || !descriptor.get) return;
+        Object.defineProperty(proto, property, {
+            configurable: true,
+            enumerable: descriptor.enumerable,
+            get: descriptor.get,
+            set(value) {
+                recordSink(sinkName, value);
+                return descriptor.set.call(this, value);
+            }
+        });
+    };
+
+    patchSetter(Element.prototype, "innerHTML", "Element.innerHTML");
+    patchSetter(Element.prototype, "outerHTML", "Element.outerHTML");
+
+    const originalInsertAdjacentHTML = Element.prototype.insertAdjacentHTML;
+    Element.prototype.insertAdjacentHTML = function(position, html) {
+        recordSink("Element.insertAdjacentHTML", html);
+        return originalInsertAdjacentHTML.call(this, position, html);
+    };
+
+    const originalWrite = Document.prototype.write;
+    Document.prototype.write = function(...args) {
+        recordSink("document.write", args.join(""));
+        return originalWrite.apply(this, args);
+    };
+
+    const originalWriteln = Document.prototype.writeln;
+    Document.prototype.writeln = function(...args) {
+        recordSink("document.writeln", args.join(""));
+        return originalWriteln.apply(this, args);
+    };
+
+    const originalEval = window.eval;
+    window.eval = function(code) {
+        recordSink("eval", code);
+        return originalEval.call(this, code);
+    };
+
+    const OriginalFunction = window.Function;
+    window.Function = function(...args) {
+        recordSink("Function", args.join("\n"));
+        return OriginalFunction.apply(this, args);
+    };
+
+    const originalSetTimeout = window.setTimeout;
+    window.setTimeout = function(handler, timeout, ...args) {
+        if (typeof handler === "string") recordSink("setTimeout(string)", handler);
+        return originalSetTimeout.call(this, handler, timeout, ...args);
+    };
+
+    const originalSetInterval = window.setInterval;
+    window.setInterval = function(handler, timeout, ...args) {
+        if (typeof handler === "string") recordSink("setInterval(string)", handler);
+        return originalSetInterval.call(this, handler, timeout, ...args);
+    };
+}
+"""
+
+
 class XSSTester:
-    """XSS vulnerability tester with multiple detection methods"""
+    """Runs reflected, stored, and DOM XSS checks."""
 
     def __init__(self, browser_manager: BrowserManager, logger: logging.Logger, config):
-        """
-        Initialize XSS tester
-
-        Args:
-            browser_manager: BrowserManager instance
-            logger: Logger instance
-            config: Configuration object
-        """
         self.browser = browser_manager
         self.payloads = config.get_xss_payloads()
         self.logger = logger
         self.config = config
         self.vulnerabilities: List[Dict[str, Any]] = []
+        self._seen_vulnerabilities = set()
 
-        # For stored XSS detection
-        self.page_hashes: Dict[str, str] = {}
+    @property
+    def active_payloads(self) -> List[str]:
+        limit = getattr(self.config, "xss_max_payloads_per_field", len(self.payloads))
+        if not limit or limit < 0:
+            return self.payloads
+        return self.payloads[:limit]
 
-    async def test_all(self, pages: List[Dict[str, Any]], forms: List[Dict[str, Any]]):
-        """
-        Run all XSS tests on discovered pages and forms
-
-        Args:
-            pages: List of page dictionaries from crawler
-            forms: List of form dictionaries from crawler
-        """
-        if getattr(self.config, 'disable_xss', False):
+    async def test_all(self, pages: List[Dict[str, Any]], forms: List[FormInfo]):
+        if getattr(self.config, "disable_xss", False):
             self.logger.info("XSS testing disabled by configuration")
             return
 
         self.logger.info(f"Starting XSS testing on {len(pages)} pages and {len(forms)} forms")
+        self.logger.info(
+            f"XSS payloads per field: {len(self.active_payloads)} "
+            f"(stored={'on' if getattr(self.config, 'active_stored_xss', True) else 'off'})"
+        )
 
-        # Test GET parameters on all pages
-        await self._test_get_parameters(pages)
+        xss_timings: Dict[str, float] = {}
 
-        # Test forms (POST and GET)
-        for form in forms:
-            await self._test_form_xss(form)
+        stage_start = perf_counter()
+        await self._test_reflected_get_parameters(pages)
+        xss_timings["reflected_get"] = perf_counter() - stage_start
+        self.logger.info(f"XSS reflected GET stage completed in {xss_timings['reflected_get']:.2f}s")
 
-        # Test for DOM-based XSS
+        if getattr(self.config, "active_forms", True):
+            stage_start = perf_counter()
+            await self._test_reflected_forms(forms)
+            xss_timings["reflected_forms"] = perf_counter() - stage_start
+            self.logger.info(f"XSS reflected form stage completed in {xss_timings['reflected_forms']:.2f}s")
+        else:
+            self.logger.info("Skipping active reflected form XSS tests")
+
+        if getattr(self.config, "active_stored_xss", True) and getattr(self.config, "active_forms", True):
+            stage_start = perf_counter()
+            await self._test_stored_forms(forms, pages)
+            xss_timings["stored"] = perf_counter() - stage_start
+            self.logger.info(f"XSS stored stage completed in {xss_timings['stored']:.2f}s")
+        else:
+            self.logger.info("Skipping stored XSS form submissions")
+
+        stage_start = perf_counter()
         await self._test_dom_xss(pages)
+        xss_timings["dom"] = perf_counter() - stage_start
+        self.logger.info(f"XSS DOM stage completed in {xss_timings['dom']:.2f}s")
 
         self.logger.info(f"XSS testing completed. Found {len(self.vulnerabilities)} vulnerabilities")
 
-    async def _test_get_parameters(self, pages: List[Dict[str, Any]]):
-        """Test all GET parameters for reflected XSS"""
+    async def _test_reflected_get_parameters(self, pages: List[Dict[str, Any]]):
+        """Test URL query parameters for immediate reflected XSS."""
+        tested_params = set()
         for page_info in pages:
-            url = page_info['url']
+            url = page_info["url"]
             parsed = urlparse(url)
             params = parse_qs(parsed.query)
-
             if not params:
                 continue
 
-            for param_name, param_values in params.items():
-                original_value = param_values[0] if param_values else ''
+            context, page, dialog_state = await self._create_isolated_page()
+            try:
+                for param_name in params:
+                    target_key = (parsed.scheme, parsed.netloc, parsed.path, param_name)
+                    if target_key in tested_params:
+                        continue
+                    tested_params.add(target_key)
 
-                for payload in self.payloads:
-                    # Create test URL with payload
-                    new_params = params.copy()
-                    new_params[param_name] = [payload]
-                    new_query = urlencode(new_params, doseq=True)
-                    test_url = urlunparse(parsed._replace(query=new_query))
+                    for payload in self.active_payloads:
+                        new_params = params.copy()
+                        new_params[param_name] = [payload]
+                        test_url = urlunparse(parsed._replace(query=urlencode(new_params, doseq=True)))
 
-                    # Test with Playwright to catch alert dialogs
-                    is_vuln, proof = await self._test_url_with_browser(test_url, payload, param_name)
+                        is_vuln, proof = await self._test_url_execution(
+                            test_url,
+                            payload,
+                            source=f"query parameter {param_name}",
+                            page=page,
+                            dialog_state=dialog_state,
+                        )
+                        if is_vuln:
+                            self._add_vulnerability(
+                                "XSS (Reflected - GET)",
+                                test_url,
+                                param_name,
+                                payload,
+                                proof,
+                                "GET",
+                            )
+                            break
+            finally:
+                await self.browser.close_page(page)
+                await self.browser.close_context(context)
 
+    async def _test_reflected_forms(self, forms: List[FormInfo]):
+        """Test browser forms by filling and submitting the real DOM form."""
+        for form in forms:
+            targets = form.xss_primary_fields
+            if not targets:
+                continue
+
+            context, page, dialog_state = await self._create_isolated_page()
+            try:
+                for field in targets:
+                    for payload in self.active_payloads:
+                        is_vuln, proof = await self._submit_real_form_and_detect(
+                            form=form,
+                            target_field=field,
+                            payload=payload,
+                            xss_kind="reflected",
+                            page=page,
+                            dialog_state=dialog_state,
+                        )
+                        if is_vuln:
+                            self._add_vulnerability(
+                                "XSS (Reflected - Form)",
+                                form.action,
+                                field.name,
+                                payload,
+                                proof,
+                                form.method.upper(),
+                                form_page=form.page_url,
+                                form_fingerprint=form.fingerprint,
+                            )
+                            break
+            finally:
+                await self.browser.close_page(page)
+                await self.browser.close_context(context)
+
+    async def _test_stored_forms(self, forms: List[FormInfo], pages: List[Dict[str, Any]]):
+        """Submit unique canary payloads and revisit pages to detect persistence."""
+        revisit_urls = self._stored_revisit_urls(forms, pages)
+        max_forms = getattr(self.config, "stored_xss_max_forms", 2)
+        max_fields = getattr(self.config, "stored_xss_max_fields", 1)
+        tested_forms = 0
+
+        for form in forms:
+            if form.method.lower() != "post":
+                continue
+            if max_forms and tested_forms >= max_forms:
+                break
+            tested_forms += 1
+
+            context, page, dialog_state = await self._create_isolated_page()
+            try:
+                for field in form.xss_primary_fields[:max_fields]:
+                    canary = f"xss_stored_{uuid.uuid4().hex[:10]}"
+                    payload = self._stored_payload(canary)
+
+                    submitted, proof = await self._submit_real_form_and_detect(
+                        form=form,
+                        target_field=field,
+                        payload=payload,
+                        xss_kind="stored",
+                        canary=canary,
+                        page=page,
+                        dialog_state=dialog_state,
+                    )
+                    if submitted:
+                        self._add_vulnerability(
+                            "XSS (Stored - Immediate Execution)",
+                            form.action,
+                            field.name,
+                            payload,
+                            proof,
+                            form.method.upper(),
+                            form_page=form.page_url,
+                            form_fingerprint=form.fingerprint,
+                        )
+                        continue
+
+                    stored_hit, stored_proof, hit_url = await self._revisit_for_stored_xss(
+                        revisit_urls,
+                        canary,
+                        payload,
+                    )
+                    if stored_hit:
+                        self._add_vulnerability(
+                            "XSS (Stored)",
+                            hit_url,
+                            field.name,
+                            payload,
+                            stored_proof,
+                            "GET",
+                            form_page=form.page_url,
+                            form_fingerprint=form.fingerprint,
+                        )
+            finally:
+                await self.browser.close_page(page)
+                await self.browser.close_context(context)
+
+    async def _test_dom_xss(self, pages: List[Dict[str, Any]]):
+        """Test DOM XSS sources: query, hash, path, window.name, storage, and postMessage."""
+        dom_payloads = [
+            "<img src=x onerror=alert(1)>",
+            "\"><svg/onload=alert(1)>",
+            "'><script>alert(1)</script>",
+        ]
+
+        max_pages = getattr(self.config, "dom_max_pages", 10)
+        max_payloads = getattr(self.config, "dom_max_payloads", len(dom_payloads))
+        stop_after_first = getattr(self.config, "dom_stop_after_first", False)
+
+        for page_info in pages[:max_pages]:
+            url = page_info["url"]
+            for payload in dom_payloads[:max_payloads]:
+                tests = [
+                    ("location.search", self._url_with_dom_query(url, payload), None),
+                    ("location.hash", self._url_with_dom_hash(url, payload), None),
+                    ("location.pathname", self._url_with_dom_path(url, payload), None),
+                ]
+
+                for source, test_url, setup in tests:
+                    is_vuln, proof = await self._test_dom_source(test_url, payload, source, setup)
                     if is_vuln:
-                        self.vulnerabilities.append({
-                            'type': 'XSS (Reflected - GET)',
-                            'url': test_url,
-                            'parameter': param_name,
-                            'payload': payload,
-                            'proof': proof,
-                            'method': 'GET'
-                        })
-                        self.logger.warning(f"XSS found: {param_name}={payload} on {url}")
-                        break  # Stop testing this parameter once found
+                        self._add_vulnerability(
+                            "XSS (DOM-based)",
+                            test_url,
+                            source,
+                            payload,
+                            proof,
+                            "GET",
+                        )
+                        if stop_after_first:
+                            return
+                        break
 
-    async def _test_form_xss(self, form_info: Dict[str, Any]):
-        """Test a form for XSS by submitting payloads"""
-        action_url = form_info['action']
-        method = form_info['method']
-        inputs = form_info['inputs']
-        original_page = form_info.get('original_page', '')
+                is_vuln, proof = await self._test_dom_source(
+                    url,
+                    payload,
+                    "window.name",
+                    {"window_name": payload},
+                )
+                if is_vuln:
+                    self._add_vulnerability("XSS (DOM-based)", url, "window.name", payload, proof, "GET")
+                    if stop_after_first:
+                        return
+                    continue
 
-        # Only test text-like inputs
-        text_inputs = [inp for inp in inputs if inp['type'] in ['text', 'search', 'textarea', 'email', 'url', None]]
-        hidden_inputs = [hidden for hidden in form_info.get('hidden_inputs', []) if hidden.get('name')]
+                is_vuln, proof = await self._test_dom_source(
+                    url,
+                    payload,
+                    "localStorage/sessionStorage",
+                    {"storage": payload},
+                )
+                if is_vuln:
+                    self._add_vulnerability(
+                        "XSS (DOM-based)",
+                        url,
+                        "localStorage/sessionStorage",
+                        payload,
+                        proof,
+                        "GET",
+                    )
+                    if stop_after_first:
+                        return
+                    continue
 
-        if not text_inputs and not hidden_inputs:
+                is_vuln, proof = await self._test_dom_source(
+                    url,
+                    payload,
+                    "postMessage",
+                    {"post_message": payload},
+                )
+                if is_vuln:
+                    self._add_vulnerability("XSS (DOM-based)", url, "postMessage", payload, proof, "GET")
+                    if stop_after_first:
+                        return
+
+    async def _submit_real_form_and_detect(
+        self,
+        form: FormInfo,
+        target_field: FormField,
+        payload: str,
+        xss_kind: str,
+        canary: Optional[str] = None,
+        page: Optional[Page] = None,
+        dialog_state: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, str]:
+        owns_context = page is None
+        context = None
+        if page is None or dialog_state is None:
+            context, page, dialog_state = await self._create_isolated_page()
+
+        try:
+            self._reset_dialog_state(dialog_state)
+            await self._prime_payload(page, payload)
+            await page.goto(form.page_url, wait_until="domcontentloaded", timeout=15000)
+            await self._wait_for_page_settle(page)
+
+            frame = self._find_frame(page, form.frame_url)
+            if not frame:
+                return False, f"Form frame not found: {form.frame_url}"
+
+            form_locator = frame.locator(form.selector).first
+            await form_locator.wait_for(state="attached", timeout=5000)
+
+            await self._prepare_form_fields(frame, form, target_field, payload)
+            self._reset_dialog_state(dialog_state)
+            await self._submit_form(frame, form)
+            await self._wait_for_page_settle(page)
+
+            proof = await self._detect_xss(page, payload, dialog_state, canary=canary)
+            if proof:
+                return True, f"{xss_kind.capitalize()} form execution detected: {proof}"
+
+            return False, ""
+
+        except PlaywrightTimeoutError as e:
+            self.logger.debug(f"Form XSS timeout on {form.page_url}: {e}")
+            return False, ""
+        except PlaywrightError as e:
+            self.logger.debug(f"Form XSS browser error on {form.page_url}: {e}")
+            return False, ""
+        except Exception as e:
+            self.logger.debug(f"Form XSS error on {form.page_url}: {e}")
+            return False, ""
+        finally:
+            if owns_context and page is not None:
+                await self.browser.close_page(page)
+            if owns_context and context is not None:
+                await self.browser.close_context(context)
+
+    async def _prepare_form_fields(self, frame: Frame, form: FormInfo,
+                                   target_field: FormField, payload: str):
+        for field in form.fields:
+            if field.disabled:
+                continue
+
+            value = payload if field.name == target_field.name else self._safe_field_value(field)
+            if field.name == target_field.name:
+                await self._set_field_value(frame, field, value, force=True)
+            elif field.xss_mode in {"primary", "secondary"} or field.required:
+                await self._set_field_value(frame, field, value, force=False)
+
+    async def _set_field_value(self, frame: Frame, field: FormField, value: str, force: bool):
+        locator = frame.locator(field.selector).first
+        try:
+            await locator.wait_for(state="attached", timeout=3000)
+
+            if field.tag == "select":
+                selected = field.selected_options or field.options
+                if selected:
+                    await locator.select_option(value=selected[0], timeout=3000)
+                return
+
+            if field.type in {"checkbox", "radio"}:
+                if field.checked:
+                    await locator.check(timeout=3000)
+                return
+
+            if field.readonly and not force:
+                return
+
+            await locator.fill(value, timeout=3000)
+
+        except Exception:
+            if force:
+                await frame.evaluate(
+                    """
+                    ({ selector, value }) => {
+                        const element = document.querySelector(selector);
+                        if (!element) return;
+                        element.removeAttribute("readonly");
+                        element.value = value;
+                        element.dispatchEvent(new Event("input", { bubbles: true }));
+                        element.dispatchEvent(new Event("change", { bubbles: true }));
+                    }
+                    """,
+                    {"selector": field.selector, "value": value},
+                )
+
+    async def _submit_form(self, frame: Frame, form: FormInfo):
+        submitter = self._choose_submitter(form)
+        if submitter and submitter.selector:
+            try:
+                await frame.locator(submitter.selector).first.click(timeout=5000)
+                return
+            except Exception as e:
+                self.logger.debug(f"Submitter click failed for {form.action}: {e}")
+
+        await frame.evaluate(
+            """
+            (selector) => {
+                const form = document.querySelector(selector);
+                if (!form) return;
+                if (form.requestSubmit) {
+                    form.requestSubmit();
+                } else {
+                    form.submit();
+                }
+            }
+            """,
+            form.selector,
+        )
+
+    async def _test_url_execution(self, url: str, payload: str, source: str,
+                                  page: Optional[Page] = None,
+                                  dialog_state: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+        owns_context = page is None
+        context = None
+        if page is None or dialog_state is None:
+            context, page, dialog_state = await self._create_isolated_page()
+
+        try:
+            self._reset_dialog_state(dialog_state)
+            await self._prime_payload(page, payload)
+            await page.goto(url, wait_until="domcontentloaded", timeout=8000)
+            await self._wait_for_page_settle(page)
+            proof = await self._detect_xss(page, payload, dialog_state)
+            if proof:
+                return True, f"{source}: {proof}"
+            return False, ""
+        except Exception as e:
+            self.logger.debug(f"URL XSS test failed for {url}: {e}")
+            return False, ""
+        finally:
+            if owns_context and page is not None:
+                await self.browser.close_page(page)
+            if owns_context and context is not None:
+                await self.browser.close_context(context)
+
+    async def _test_dom_source(
+        self,
+        url: str,
+        payload: str,
+        source: str,
+        setup: Optional[Dict[str, str]],
+    ) -> Tuple[bool, str]:
+        context, page, dialog_state = await self._create_isolated_page()
+
+        try:
+            await self._prime_payload(page, payload)
+
+            if setup and "storage" in setup:
+                storage_payload = json.dumps(setup["storage"])
+                await page.add_init_script(
+                    f"""
+                    try {{
+                        localStorage.setItem("xss_dom_payload", {storage_payload});
+                        sessionStorage.setItem("xss_dom_payload", {storage_payload});
+                    }} catch (e) {{}}
+                    """
+                )
+
+            if setup and "window_name" in setup:
+                await page.goto("about:blank")
+                await page.evaluate("(value) => { window.name = value; }", setup["window_name"])
+
+            await page.goto(url, wait_until="domcontentloaded", timeout=8000)
+
+            if setup and "post_message" in setup:
+                await page.evaluate("(value) => { window.postMessage(value, '*'); }", setup["post_message"])
+
+            await self._wait_for_page_settle(page)
+            proof = await self._detect_xss(page, payload, dialog_state)
+            if proof:
+                return True, f"{source}: {proof}"
+            return False, ""
+
+        except Exception as e:
+            self.logger.debug(f"DOM XSS test failed for {url} via {source}: {e}")
+            return False, ""
+        finally:
+            await self.browser.close_page(page)
+            await self.browser.close_context(context)
+
+    async def _revisit_for_stored_xss(
+        self,
+        urls: List[str],
+        canary: str,
+        payload: str,
+    ) -> Tuple[bool, str, str]:
+        context, page, dialog_state = await self._create_isolated_page()
+        try:
+            for url in urls:
+                is_vuln, proof = await self._test_url_execution(
+                    url,
+                    payload,
+                    source=f"stored canary {canary}",
+                    page=page,
+                    dialog_state=dialog_state,
+                )
+                if is_vuln:
+                    return True, proof, url
+            return False, "", ""
+        finally:
+            await self.browser.close_page(page)
+            await self.browser.close_context(context)
+
+    async def _ensure_instrumentation(self, page: Page):
+        if getattr(page, "_scanner_xss_instrumented", False):
             return
+        await page.add_init_script(DOM_SINK_INSTRUMENTATION)
+        setattr(page, "_scanner_xss_instrumented", True)
 
-        context = await self.browser.new_context()
+    async def _prime_payload(self, page: Page, payload: str):
+        await self._ensure_instrumentation(page)
+        escaped_payload = json.dumps(payload)
+        await page.add_init_script(f"window.__xssExpectedPayload = {escaped_payload};")
+        try:
+            await page.evaluate(
+                "(value) => { window.__xssExpectedPayload = value; window.__xssSinkHits = []; window.__xssHits = []; }",
+                payload,
+            )
+        except Exception:
+            pass
+
+    async def _detect_xss(
+        self,
+        page: Page,
+        payload: str,
+        dialog_state: Dict[str, Any],
+        canary: Optional[str] = None,
+    ) -> str:
+        if dialog_state["triggered"]:
+            return f"dialog triggered: {dialog_state['message']}"
+
+        runtime_hits = await page.evaluate(
+            """
+            () => ({
+                hits: window.__xssHits || [],
+                sinks: window.__xssSinkHits || []
+            })
+            """
+        )
+        if runtime_hits.get("hits"):
+            return f"runtime marker hit: {runtime_hits['hits'][0]}"
+        if runtime_hits.get("sinks"):
+            sink = runtime_hits["sinks"][0]
+            return f"payload reached dangerous sink: {sink.get('sink')}"
+
+        content = await page.content()
+        if canary and canary in content:
+            return f"stored canary present in response: {canary}"
+        if payload in content and ("<" in payload or ">" in payload):
+            escaped_payload = payload.replace("<", "&lt;").replace(">", "&gt;")
+            if escaped_payload not in content:
+                return "payload found unescaped in DOM"
+
+        return ""
+
+    async def _wait_for_page_settle(self, page: Page):
+        try:
+            await page.wait_for_load_state("networkidle", timeout=1500)
+        except Exception:
+            pass
+        try:
+            await page.wait_for_timeout(150)
+        except Exception:
+            pass
+
+    async def _create_isolated_page(self) -> Tuple[Any, Page, Dict[str, Any]]:
+        context = await self.browser.new_context_from_scan_state()
         page = await self.browser.new_page(context=context)
         dialog_state = {"triggered": False, "message": ""}
 
@@ -124,242 +675,118 @@ class XSSTester:
             await dialog.dismiss()
 
         page.on("dialog", on_dialog)
+        await self._ensure_instrumentation(page)
+        return context, page, dialog_state
 
-        try:
-            for target_input in text_inputs:
-                field_name = target_input.get('name')
-                if not field_name:
-                    continue
+    @staticmethod
+    def _reset_dialog_state(dialog_state: Dict[str, Any]):
+        dialog_state["triggered"] = False
+        dialog_state["message"] = ""
 
-                for payload in self.payloads:
-                    form_data = {}
-                    for inp in inputs:
-                        input_name = inp.get('name')
-                        if not input_name:
-                            continue
-                        if input_name == field_name:
-                            form_data[input_name] = payload
-                        else:
-                            # Use default or existing value for non-target fields.
-                            form_data[input_name] = inp.get('value', 'test')
+    def _find_frame(self, page: Page, frame_url: str) -> Optional[Frame]:
+        if not frame_url:
+            return page.main_frame
 
-                    is_vuln, proof = await self._submit_form_and_detect(
-                        page, action_url, method, form_data, original_page, payload, dialog_state
-                    )
+        for frame in page.frames:
+            if frame.url == frame_url:
+                return frame
 
-                    if is_vuln:
-                        self.vulnerabilities.append({
-                            'type': 'XSS (Reflected - Form)',
-                            'url': action_url,
-                            'parameter': field_name,
-                            'payload': payload,
-                            'proof': proof,
-                            'method': method.upper(),
-                            'form_page': original_page
-                        })
-                        self.logger.warning(f"XSS found in form {action_url}, field {field_name}")
-                        break
+        for frame in page.frames:
+            if urlparse(frame.url)._replace(query="", fragment="") == urlparse(frame_url)._replace(query="", fragment=""):
+                return frame
 
-            for hidden in hidden_inputs:
-                field_name = hidden['name']
-                for payload in self.payloads:
-                    form_data = {inp['name']: inp.get('value', '') for inp in inputs if inp.get('name')}
-                    form_data[field_name] = payload
-                    is_vuln, proof = await self._submit_form_and_detect(
-                        page, action_url, method, form_data, original_page, payload, dialog_state
-                    )
-                    if is_vuln:
-                        self.vulnerabilities.append({
-                            'type': 'XSS (Reflected - Hidden Field)',
-                            'url': action_url,
-                            'parameter': field_name,
-                            'payload': payload,
-                            'proof': proof,
-                            'method': method.upper(),
-                            'form_page': original_page
-                        })
-                        self.logger.warning(f"XSS found in form {action_url}, hidden field {field_name}")
-                        break
-        finally:
-            await self.browser.close_page(page)
-            await self.browser.close_context(context)
+        return page.main_frame
 
-    async def _test_url_with_browser(self, url: str, payload: str, param_name: str) -> tuple[bool, str]:
-        """
-        Test a URL by loading it in the browser and checking for XSS
+    def _choose_submitter(self, form: FormInfo) -> Optional[FormSubmitter]:
+        enabled = [submitter for submitter in form.submitters if not submitter.disabled]
+        return enabled[0] if enabled else None
 
-        Returns:
-            (is_vulnerable, proof_message)
-        """
-        page = await self.browser.new_page()
-        dialog_triggered = False
-        dialog_message = ""
+    def _safe_field_value(self, field: FormField) -> str:
+        if field.value:
+            return field.value
+        if field.selected_options:
+            return field.selected_options[0]
+        if field.options:
+            return field.options[0]
+        if field.type == "email":
+            return "scanner@example.test"
+        if field.type == "url":
+            return "https://example.test/"
+        if field.type == "tel":
+            return "1234567890"
+        if field.type in {"number", "range"}:
+            return "1"
+        if field.type in {"date"}:
+            return "2026-01-01"
+        if field.type in {"datetime-local"}:
+            return "2026-01-01T00:00"
+        if field.type in {"time"}:
+            return "00:00"
+        if field.type in {"month"}:
+            return "2026-01"
+        if field.type in {"week"}:
+            return "2026-W01"
+        return "test"
 
-        async def on_dialog(dialog: Dialog):
-            nonlocal dialog_triggered, dialog_message
-            dialog_triggered = True
-            dialog_message = dialog.message
-            await dialog.dismiss()
+    def _stored_payload(self, canary: str) -> str:
+        return (
+            f"<img src=x onerror=\"window.__xssHits=window.__xssHits||[];"
+            f"window.__xssHits.push('{canary}')\">"
+        )
 
-        try:
-            page.on("dialog", on_dialog)
+    def _stored_revisit_urls(self, forms: List[FormInfo], pages: List[Dict[str, Any]]) -> List[str]:
+        urls = []
+        for page in pages:
+            urls.append(page["url"])
+        for form in forms:
+            urls.append(form.page_url)
+            urls.extend(form.occurrences)
+        max_pages = getattr(self.config, "stored_xss_max_revisit_pages", 10)
+        return list(dict.fromkeys(urls))[:max_pages]
 
-            # Navigate to test URL
-            await page.goto(url, wait_until="networkidle", timeout=10000)
+    def _url_with_dom_query(self, url: str, payload: str) -> str:
+        parsed = urlparse(url)
+        params = parse_qs(parsed.query)
+        params["xss_dom"] = [payload]
+        return urlunparse(parsed._replace(query=urlencode(params, doseq=True)))
 
-            # Check for dialog
-            if dialog_triggered:
-                return True, f"Alert dialog triggered: {dialog_message}"
+    def _url_with_dom_hash(self, url: str, payload: str) -> str:
+        parsed = urlparse(url)
+        return urlunparse(parsed._replace(fragment=payload))
 
-            # Check for console errors that might indicate XSS
-            console_errors = []
+    def _url_with_dom_path(self, url: str, payload: str) -> str:
+        parsed = urlparse(url)
+        base_path = parsed.path.rstrip("/")
+        new_path = f"{base_path}/{quote(payload, safe='')}"
+        return urlunparse(parsed._replace(path=new_path))
 
-            def on_console(msg):
-                if msg.type in ['error', 'warning'] and ('script' in msg.text.lower() or 'xss' in msg.text.lower()):
-                    console_errors.append(msg.text)
-
-            page.on("console", on_console)
-
-            # Check for injected script elements in DOM
-            injected_script = await page.evaluate('''
-                (payload) => {
-                    const html = document.documentElement.innerHTML;
-                    if (html.includes(payload) && (payload.includes('<') || payload.includes('script'))) {
-                        return true;
-                    }
-                    return false;
-                }
-            ''', payload)
-
-            if injected_script:
-                return True, "Payload found unescaped in DOM"
-
-            if console_errors:
-                return True, f"Console error: {console_errors[0][:100]}"
-
-            return False, ""
-
-        except PlaywrightError as e:
-            self.logger.debug(f"Browser error during XSS test: {e}")
-            return False, ""
-        except Exception as e:
-            self.logger.debug(f"Unexpected error: {e}")
-            return False, ""
-        finally:
-            await self.browser.close_page(page)
-
-    async def _submit_form_and_detect(self, page: Page, action_url: str, method: str, form_data: Dict[str, str],
-                                      original_page: str, payload: str,
-                                      dialog_state: Dict[str, Any]) -> tuple[bool, str]:
-        """
-        Submit a form and detect XSS in response
-
-        Returns:
-            (is_vulnerable, proof_message)
-        """
-        try:
-            dialog_state["triggered"] = False
-            dialog_state["message"] = ""
-
-            # Reuse one page per form, resetting it to a known state before each attempt.
-            if original_page and original_page != action_url:
-                await page.goto(original_page, wait_until="networkidle", timeout=10000)
-            elif page.url != "about:blank":
-                await page.goto("about:blank")
-
-            # Ignore dialogs from the reset navigation and track only the current submit attempt.
-            dialog_state["triggered"] = False
-            dialog_state["message"] = ""
-
-            # Submit form via JavaScript to handle all form types
-            await page.evaluate('''
-                async ({ formData, action, method }) => {
-                    const form = document.createElement('form');
-                    form.method = method;
-                    form.action = action;
-                    form.enctype = "application/x-www-form-urlencoded";
-
-                    for (const [name, value] of Object.entries(formData)) {
-                        const input = document.createElement('input');
-                        input.type = 'hidden';
-                        input.name = name;
-                        input.value = value;
-                        form.appendChild(input);
-                    }
-
-                    document.body.appendChild(form);
-                    form.submit();
-
-                    // Wait for navigation
-                    return new Promise((resolve) => {
-                        setTimeout(() => resolve({ success: true }), 2000);
-                    });
-                }
-            ''', {"formData": form_data, "action": action_url, "method": method})
-
-            # Wait for page to load after submission
-            await page.wait_for_load_state("networkidle", timeout=10000)
-
-            if dialog_state["triggered"]:
-                return True, f"Alert dialog: {dialog_state['message']}"
-
-            # Check for payload in page content
-            content = await page.content()
-            if payload in content and ('<' in payload or '>' in payload):
-                # Check if it's escaped
-                escaped_payload = payload.replace('<', '&lt;').replace('>', '&gt;')
-                if escaped_payload not in content:
-                    return True, "Payload found unescaped in response"
-
-            return False, ""
-
-        except Exception as e:
-            self.logger.debug(f"Form submission error: {e}")
-            return False, ""
-
-    async def _test_dom_xss(self, pages: List[Dict[str, Any]]):
-        """
-        Test for DOM-based XSS by injecting payloads into URL fragments and watching for DOM changes
-        """
-        dom_payloads = [
-            "#'><script>alert(1)</script>",
-            "#<img src=x onerror=alert(1)>",
-            "#javascript:alert(1)",
-            "#<svg/onload=alert(1)>"
-        ]
-
-        for page_info in pages[:10]:  # Limit to first 10 pages for performance
-            url = page_info['url']
-
-            for payload in dom_payloads:
-                test_url = url + payload
-                page = await self.browser.new_page()
-
-                try:
-                    dialog_triggered = False
-
-                    async def on_dialog(dialog: Dialog):
-                        nonlocal dialog_triggered
-                        dialog_triggered = True
-                        await dialog.dismiss()
-
-                    page.on("dialog", on_dialog)
-
-                    await page.goto(test_url, wait_until="networkidle", timeout=10000)
-
-                    if dialog_triggered:
-                        self.vulnerabilities.append({
-                            'type': 'XSS (DOM-based)',
-                            'url': test_url,
-                            'parameter': 'URL fragment',
-                            'payload': payload,
-                            'proof': 'Alert dialog triggered from DOM manipulation',
-                            'method': 'GET'
-                        })
-                        self.logger.warning(f"DOM XSS found on {url}")
-                        break
-
-                except Exception as e:
-                    self.logger.debug(f"DOM XSS test error: {e}")
-                finally:
-                    await self.browser.close_page(page)
+    def _add_vulnerability(
+        self,
+        vuln_type: str,
+        url: str,
+        parameter: str,
+        payload: str,
+        proof: str,
+        method: str,
+        **extra: Any,
+    ):
+        vuln = {
+            "type": vuln_type,
+            "url": url,
+            "parameter": parameter,
+            "payload": payload,
+            "proof": proof,
+            "method": method,
+        }
+        vuln.update(extra)
+        dedupe_key = (
+            vuln.get("type"),
+            vuln.get("url"),
+            vuln.get("parameter"),
+            vuln.get("payload"),
+        )
+        if dedupe_key in self._seen_vulnerabilities:
+            return
+        self._seen_vulnerabilities.add(dedupe_key)
+        self.vulnerabilities.append(vuln)
+        self.logger.warning(f"{vuln_type} found: {parameter} on {url}")

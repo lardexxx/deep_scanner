@@ -4,7 +4,7 @@ Handles browser lifecycle, context creation, page pooling, and resource cleanup
 """
 from scanner.config import Config
 import asyncio
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Union
 from playwright.async_api import (
     async_playwright,
     Playwright,
@@ -35,6 +35,7 @@ class BrowserManager:
 
         self.playwright: Optional[Playwright] = None
         self.browser: Optional[Browser] = None
+        self.scan_context: Optional[BrowserContext] = None
         self.contexts: List[BrowserContext] = []
         self.context_semaphore: asyncio.Semaphore = None
         self._cm_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -72,7 +73,7 @@ class BrowserManager:
             self.logger.error(f"Failed to start browser: {e}")
             raise
 
-    async def new_context(self, storage_state: Optional[Dict] = None,
+    async def new_context(self, storage_state: Optional[Union[Dict, str]] = None,
                           extra_headers: Optional[Dict] = None) -> BrowserContext:
         """
         Create a new browser context (isolated session)
@@ -122,6 +123,38 @@ class BrowserManager:
             self.context_semaphore.release()
             self.logger.error(f"Failed to create context: {e}")
             raise
+
+    async def get_scan_context(self) -> BrowserContext:
+        """Return the shared scan context, preserving cookies/storage across pages."""
+        if self.scan_context:
+            return self.scan_context
+
+        self.scan_context = await self.new_context(
+            storage_state=self.config.storage_state,
+            extra_headers=self.config.extra_headers or None,
+        )
+        self.logger.info("Created shared scan context")
+        return self.scan_context
+
+    async def new_scan_page(self) -> Page:
+        """Create a page in the shared scan context."""
+        context = await self.get_scan_context()
+        return await self.new_page(context=context)
+
+    async def new_context_from_scan_state(self) -> BrowserContext:
+        """Create an isolated context initialized with current scan storage."""
+        scan_context = await self.get_scan_context()
+        storage_state = await scan_context.storage_state()
+        return await self.new_context(
+            storage_state=storage_state,
+            extra_headers=self.config.extra_headers or None,
+        )
+
+    async def cookie_header_for_url(self, url: str) -> str:
+        """Build a Cookie header for aiohttp-based testers from scan context cookies."""
+        scan_context = await self.get_scan_context()
+        cookies = await scan_context.cookies([url])
+        return "; ".join(f"{cookie['name']}={cookie['value']}" for cookie in cookies)
 
     async def new_page(self, context: Optional[BrowserContext] = None) -> Page:
         """
@@ -177,6 +210,8 @@ class BrowserManager:
                 pass
             finally:
                 self.contexts.remove(context)
+                if self.scan_context is context:
+                    self.scan_context = None
                 if self.context_semaphore is not None:
                     self.context_semaphore.release()
                 self.logger.debug(f"Closed context (remaining: {len(self.contexts)})")

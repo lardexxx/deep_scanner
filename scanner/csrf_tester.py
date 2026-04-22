@@ -13,6 +13,8 @@ from typing import List, Dict, Any, Optional, Tuple, Set
 import aiohttp
 from bs4 import BeautifulSoup
 
+from scanner.models import FormField, FormInfo
+from scanner.request_builder import FormRequestBuilder, RequestTarget
 from scanner.utils import looks_like_csrf_token
 import logging
 
@@ -58,18 +60,21 @@ class CSRFTester:
         self.vulnerabilities: List[Dict[str, Any]] = []
         self.session: Optional[aiohttp.ClientSession] = None
         self.visited_forms: Set[str] = set()
+        self.request_builder = FormRequestBuilder()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Get or create HTTP session"""
         if not self.session:
+            headers = {
+                'User-Agent': self.config.user_agent if hasattr(self.config, 'user_agent') else 'Mozilla/5.0'
+            }
+            headers.update(getattr(self.config, "extra_headers", {}) or {})
             self.session = aiohttp.ClientSession(
-                headers={
-                    'User-Agent': self.config.user_agent if hasattr(self.config, 'user_agent') else 'Mozilla/5.0'
-                }
+                headers=headers
             )
         return self.session
 
-    async def test_all(self, forms: List[Dict[str, Any]], pages: List[Dict[str, Any]]):
+    async def test_all(self, forms: List[FormInfo], pages: List[Dict[str, Any]]):
         """
         Run CSRF tests on all discovered forms
 
@@ -93,7 +98,7 @@ class CSRFTester:
         await self.close()
         self.logger.info(f"CSRF testing completed. Found {len(self.vulnerabilities)} vulnerabilities")
 
-    async def _test_form_csrf(self, form_info: Dict[str, Any]):
+    async def _test_form_csrf(self, form_info: FormInfo):
         """
         Test a single form for CSRF vulnerabilities
 
@@ -102,8 +107,8 @@ class CSRFTester:
         2. If yes, attempt to submit without token
         3. Check if Referer/Origin headers are validated
         """
-        action_url = form_info['action']
-        method = form_info['method'].upper()
+        action_url = form_info.action
+        method = form_info.method.upper()
 
         # Skip GET forms for CSRF (though they can be vulnerable, less common)
         if method == 'GET':
@@ -114,25 +119,27 @@ class CSRFTester:
         token_name = None
         token_value = None
 
-        # Check visible inputs
-        for inp in form_info['inputs']:
-            if self._is_csrf_token_field(inp['name']):
+        for field in form_info.fields:
+            if self._is_csrf_token_field(field.name):
                 has_token = True
-                token_name = inp['name']
-                token_value = inp.get('value', '')
+                token_name = field.name
+                token_value = field.value
                 break
-
-        # Check hidden inputs
-        if not has_token:
-            for hidden in form_info.get('hidden_inputs', []):
-                if self._is_csrf_token_field(hidden['name']):
-                    has_token = True
-                    token_name = hidden['name']
-                    token_value = hidden.get('value', '')
-                    break
 
         # Case 1: No CSRF token found at all
         if not has_token:
+            if not getattr(self.config, "active_csrf", True):
+                self.vulnerabilities.append({
+                    'type': 'CSRF (Missing anti-CSRF token)',
+                    'url': action_url,
+                    'method': method,
+                    'proof': 'No CSRF token field detected in form (passive finding)',
+                    'confirmed': False,
+                    'form_page': form_info.page_url
+                })
+                self.logger.warning(f"CSRF vulnerability (missing token): {action_url}")
+                return
+
             # Verify by attempting a request without token (if we can determine impact)
             is_confirmed, proof = await self._attempt_csrf_exploit(form_info, remove_token=True)
 
@@ -142,7 +149,7 @@ class CSRFTester:
                 'method': method,
                 'proof': proof or 'No CSRF token field detected in form',
                 'confirmed': is_confirmed,
-                'form_page': form_info.get('original_page', 'unknown')
+                'form_page': form_info.page_url
             })
             self.logger.warning(f"CSRF vulnerability (missing token): {action_url}")
             return
@@ -158,9 +165,12 @@ class CSRFTester:
                 'method': method,
                 'proof': f'Token "{token_name}" appears weak: {token_strength}',
                 'confirmed': False,
-                'form_page': form_info.get('original_page', 'unknown')
+                'form_page': form_info.page_url
             })
             self.logger.warning(f"Weak CSRF token on {action_url}")
+
+        if not getattr(self.config, "active_csrf", True):
+            return
 
         # Attempt to bypass by removing token
         is_confirmed, proof = await self._attempt_csrf_exploit(form_info, remove_token=True)
@@ -171,7 +181,7 @@ class CSRFTester:
                 'method': method,
                 'proof': proof,
                 'confirmed': True,
-                'form_page': form_info.get('original_page', 'unknown')
+                'form_page': form_info.page_url
             })
             return
 
@@ -184,7 +194,7 @@ class CSRFTester:
                 'method': method,
                 'proof': 'Request accepted with missing/forged Referer header',
                 'confirmed': True,
-                'form_page': form_info.get('original_page', 'unknown')
+                'form_page': form_info.page_url
             })
 
     def _is_csrf_token_field(self, field_name: str) -> bool:
@@ -218,36 +228,21 @@ class CSRFTester:
 
         return 'unknown'
 
-    async def _attempt_csrf_exploit(self, form_info: Dict[str, Any], remove_token: bool = True) -> Tuple[bool, str]:
+    async def _attempt_csrf_exploit(self, form_info: FormInfo, remove_token: bool = True) -> Tuple[bool, str]:
         """
         Attempt to submit form without CSRF token to verify vulnerability
 
         Returns:
             (is_vulnerable, proof_message)
         """
-        action_url = form_info['action']
-        method = form_info['method'].upper()
-
-        # Prepare form data
-        data = {}
         token_name_removed = None
+        exclude_names: Set[str] = set()
+        for field in form_info.fields:
+            if remove_token and self._is_csrf_token_field(field.name):
+                token_name_removed = field.name
+                exclude_names.add(field.name)
 
-        # Add all inputs except CSRF tokens if remove_token=True
-        for inp in form_info['inputs']:
-            name = inp['name']
-            if remove_token and self._is_csrf_token_field(name):
-                token_name_removed = name
-                continue
-            data[name] = inp.get('value', 'test_value_' + name)
-
-        # Also add hidden inputs
-        for hidden in form_info.get('hidden_inputs', []):
-            name = hidden['name']
-            if remove_token and self._is_csrf_token_field(name):
-                token_name_removed = name
-                continue
-            if name not in data:
-                data[name] = hidden.get('value', '')
+        target = self.request_builder.build(form_info, exclude_names=exclude_names)
 
         # Send request without token
         session = await self._get_session()
@@ -256,7 +251,7 @@ class CSRFTester:
             # We need to detect if request succeeded in changing state
             # This is heuristic: check response status and content
             # For demo, we check if response is not an error (200 OK) and not redirect to login
-            async with session.post(action_url, data=data, ssl=False, allow_redirects=False) as resp:
+            async with self._send_target(session, target, allow_redirects=False) as resp:
                 status = resp.status
                 text = await resp.text()
 
@@ -284,21 +279,17 @@ class CSRFTester:
             self.logger.debug(f"CSRF exploit attempt failed: {e}")
             return False, str(e)
 
-    async def _test_referer_validation(self, action_url: str, form_info: Dict[str, Any]) -> bool:
+    async def _test_referer_validation(self, action_url: str, form_info: FormInfo) -> bool:
         """
         Test if server validates Referer/Origin headers
         """
         session = await self._get_session()
-
-        # Prepare data (include token if present, we're testing referer only)
-        data = {}
-        for inp in form_info['inputs']:
-            data[inp['name']] = inp.get('value', 'test')
+        target = self.request_builder.build(form_info)
 
         # Send request with missing Referer
         headers = {'Referer': '', 'Origin': ''}
         try:
-            async with session.post(action_url, data=data, headers=headers, ssl=False, allow_redirects=False) as resp:
+            async with self._send_target(session, target, headers=headers, allow_redirects=False) as resp:
                 if resp.status == 200:
                     # Check response for error about referer
                     text = await resp.text()
@@ -310,7 +301,7 @@ class CSRFTester:
         # Send request with forged Referer
         headers = {'Referer': 'https://evil.com', 'Origin': 'https://evil.com'}
         try:
-            async with session.post(action_url, data=data, headers=headers, ssl=False, allow_redirects=False) as resp:
+            async with self._send_target(session, target, headers=headers, allow_redirects=False) as resp:
                 if resp.status == 200:
                     text = await resp.text()
                     if 'referer' not in text.lower():
@@ -319,6 +310,28 @@ class CSRFTester:
             pass
 
         return False
+
+    def _safe_field_value(self, field: FormField) -> str:
+        return self.request_builder.safe_field_value(field)
+
+    def _send_target(self, session: aiohttp.ClientSession, target: RequestTarget,
+                     headers: Optional[Dict[str, str]] = None, allow_redirects: bool = False):
+        method = target.method.lower()
+        if method == "get":
+            return session.get(
+                target.url,
+                headers=headers,
+                ssl=False,
+                allow_redirects=allow_redirects,
+            )
+        return session.request(
+            method,
+            target.url,
+            data=target.data,
+            headers=headers,
+            ssl=False,
+            allow_redirects=allow_redirects,
+        )
 
     async def _test_risky_get_requests(self, pages: List[Dict[str, Any]]):
         """

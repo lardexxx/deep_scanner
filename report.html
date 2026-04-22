@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Security Scan Report - https://studfile.net/</title>
+    <title>Security Scan Report - https://demo.testfire.net/</title>
     <style>
         * {
             margin: 0;
@@ -180,13 +180,13 @@
     <div class="container">
         <div class="header">
             <h1>🔒 Vulnerability Scan Report</h1>
-            <p><strong>Target:</strong> https://studfile.net/</p>
-            <p><strong>Scan Date:</strong> 2026-04-19 15:54:36</p>
+            <p><strong>Target:</strong> https://demo.testfire.net/</p>
+            <p><strong>Scan Date:</strong> 2026-04-21 13:29:26</p>
         </div>
 
         <div class="stats">
             <div class="stat-card">
-                <div class="stat-number">0</div>
+                <div class="stat-number">3</div>
                 <div class="stat-label">XSS Vulnerabilities</div>
             </div>
             <div class="stat-card">
@@ -194,19 +194,103 @@
                 <div class="stat-label">SQLi Vulnerabilities</div>
             </div>
             <div class="stat-card">
-                <div class="stat-number">0</div>
+                <div class="stat-number">1</div>
                 <div class="stat-label">CSRF Vulnerabilities</div>
             </div>
             <div class="stat-card">
-                <div class="stat-number">0</div>
+                <div class="stat-number">4</div>
                 <div class="stat-label">Total Issues</div>
             </div>
         </div>
 
         <div class="content">
             <div class="section">
-                <h2 class="section-title">🐞 XSS Vulnerabilities (0)</h2>
-                <div class="empty-state">✅ No XSS vulnerabilities found</div>
+                <h2 class="section-title">🐞 XSS Vulnerabilities (3)</h2>
+                
+            <div class="vuln-card">
+                <div class="vuln-header" onclick="toggleDetails('xss_0')">
+                    <span class="vuln-type">XSS (Reflected - Form)</span>
+                    <span class="severity severity-high">HIGH</span>
+                </div>
+                <div class="vuln-details" id="xss_0">
+                    <div class="detail-row">
+                        <span class="detail-label">📍 URL:</span>
+                        <div class="detail-value">https://demo.testfire.net/search.jsp</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">🔧 Parameter:</span>
+                        <div class="detail-value">query</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">📦 Payload:</span>
+                        <div class="detail-value"><script>alert(1)</script></div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">📝 Method:</span>
+                        <div class="detail-value">GET</div>
+                    </div>
+                    <div class="proof">
+                        <strong>🔍 Proof:</strong> Reflected form execution detected: dialog triggered: 1
+                    </div>
+                </div>
+            </div>
+            
+            <div class="vuln-card">
+                <div class="vuln-header" onclick="toggleDetails('xss_1')">
+                    <span class="vuln-type">XSS (Reflected - Form)</span>
+                    <span class="severity severity-high">HIGH</span>
+                </div>
+                <div class="vuln-details" id="xss_1">
+                    <div class="detail-row">
+                        <span class="detail-label">📍 URL:</span>
+                        <div class="detail-value">https://demo.testfire.net/sendFeedback</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">🔧 Parameter:</span>
+                        <div class="detail-value">name</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">📦 Payload:</span>
+                        <div class="detail-value"><script>alert(1)</script></div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">📝 Method:</span>
+                        <div class="detail-value">POST</div>
+                    </div>
+                    <div class="proof">
+                        <strong>🔍 Proof:</strong> Reflected form execution detected: dialog triggered: 1
+                    </div>
+                </div>
+            </div>
+            
+            <div class="vuln-card">
+                <div class="vuln-header" onclick="toggleDetails('xss_2')">
+                    <span class="vuln-type">XSS (Stored - Immediate Execution)</span>
+                    <span class="severity severity-high">HIGH</span>
+                </div>
+                <div class="vuln-details" id="xss_2">
+                    <div class="detail-row">
+                        <span class="detail-label">📍 URL:</span>
+                        <div class="detail-value">https://demo.testfire.net/sendFeedback</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">🔧 Parameter:</span>
+                        <div class="detail-value">name</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">📦 Payload:</span>
+                        <div class="detail-value"><img src=x onerror="window.__xssHits=window.__xssHits||[];window.__xssHits.push('xss_stored_35f90a0496')"></div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">📝 Method:</span>
+                        <div class="detail-value">POST</div>
+                    </div>
+                    <div class="proof">
+                        <strong>🔍 Proof:</strong> Stored form execution detected: runtime marker hit: xss_stored_35f90a0496
+                    </div>
+                </div>
+            </div>
+            
             </div>
 
             <div class="section">
@@ -215,8 +299,36 @@
             </div>
 
             <div class="section">
-                <h2 class="section-title">🔑 CSRF Vulnerabilities (0)</h2>
-                <div class="empty-state">✅ No CSRF vulnerabilities found</div>
+                <h2 class="section-title">🔑 CSRF Vulnerabilities (1)</h2>
+                
+            <div class="vuln-card">
+                <div class="vuln-header" onclick="toggleDetails('csrf_0')">
+                    <span class="vuln-type">CSRF (Missing anti-CSRF token)</span>
+                    <span class="severity severity-medium">MEDIUM</span>
+                </div>
+                <div class="vuln-details" id="csrf_0">
+                    <div class="detail-row">
+                        <span class="detail-label">📍 URL:</span>
+                        <div class="detail-value">https://demo.testfire.net/sendFeedback</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">🔧 Parameter:</span>
+                        <div class="detail-value">N/A</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">📦 Payload:</span>
+                        <div class="detail-value">N/A</div>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">📝 Method:</span>
+                        <div class="detail-value">POST</div>
+                    </div>
+                    <div class="proof">
+                        <strong>🔍 Proof:</strong> Request accepted with modified token (HTTP 200)
+                    </div>
+                </div>
+            </div>
+            
             </div>
         </div>
 

@@ -15,6 +15,8 @@ from scanner.sqli_tester import SQLiTester
 from scanner.csrf_tester import CSRFTester
 from scanner.reporter import Reporter
 from scanner.logger import setup_logger
+from scanner.models import FormField, FormInfo, FormSubmitter
+from scanner.request_builder import FormRequestBuilder, RequestTarget
 
 __all__ = [
     'Config',
@@ -24,5 +26,10 @@ __all__ = [
     'SQLiTester',
     'CSRFTester',
     'Reporter',
-    'setup_logger'
+    'setup_logger',
+    'FormField',
+    'FormInfo',
+    'FormSubmitter',
+    'FormRequestBuilder',
+    'RequestTarget',
 ]

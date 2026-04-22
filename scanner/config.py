@@ -31,6 +31,8 @@ class Config:
     proxy: Optional[str] = None
     timeout: int = 30000  # milliseconds
     max_contexts: int = 5
+    storage_state: Optional[str] = None
+    extra_headers: Dict[str, str] = field(default_factory=dict)
 
     # Payload files
     xss_payloads_file: str = "payloads/xss.txt"
@@ -47,10 +49,21 @@ class Config:
     disable_xss: bool = False
     disable_sqli: bool = False
     disable_csrf: bool = False
+    active_forms: bool = True
+    active_stored_xss: bool = True
+    active_csrf: bool = True
+    dom_max_pages: int = 10
+    dom_max_payloads: int = 3
+    dom_stop_after_first: bool = False
+    xss_max_payloads_per_field: int = 4
+    stored_xss_max_forms: int = 2
+    stored_xss_max_fields: int = 1
+    stored_xss_max_revisit_pages: int = 10
 
     # Reporting
     output_report: str = "report.html"
     report_format: str = "html"  # html, json, xml
+    dump_crawl: Optional[str] = None
 
     # Misc
     verbose: bool = False
@@ -86,6 +99,9 @@ Examples:
         parser.add_argument("--proxy", help="Proxy URL (e.g., http://127.0.0.1:8080)")
         parser.add_argument("--timeout", type=int, default=None, help="Page load timeout in ms")
         parser.add_argument("--max-contexts", type=int, default=None, help="Maximum concurrent browser contexts")
+        parser.add_argument("--storage-state", help="Playwright storage_state JSON for authenticated scans")
+        parser.add_argument("--header", action="append", default=[],
+                            help="Extra HTTP header, e.g. --header 'Authorization: Bearer ...'")
 
         # Testing
         parser.add_argument("--sql-timeout", type=int, default=None,
@@ -93,10 +109,26 @@ Examples:
         parser.add_argument("--no-xss", action="store_true", default=None, help="Disable XSS testing")
         parser.add_argument("--no-sqli", action="store_true", default=None, help="Disable SQLi testing")
         parser.add_argument("--no-csrf", action="store_true", default=None, help="Disable CSRF testing")
+        parser.add_argument("--safe", action="store_true", default=None,
+                            help="Disable active form submissions, stored XSS submits, and active CSRF probes")
+        parser.add_argument("--no-active-forms", action="store_true", default=None,
+                            help="Skip active form submissions in XSS/SQLi form tests")
+        parser.add_argument("--no-stored-xss", action="store_true", default=None,
+                            help="Skip stored XSS form submissions")
+        parser.add_argument("--no-active-csrf", action="store_true", default=None,
+                            help="Skip active CSRF exploit attempts")
+        parser.add_argument("--dom-max-pages", type=int, default=None, help="Maximum pages for DOM XSS tests")
+        parser.add_argument("--xss-max-payloads-per-field", type=int, default=None,
+                            help="Maximum XSS payloads tested per field")
+        parser.add_argument("--stored-xss-max-forms", type=int, default=None,
+                            help="Maximum POST forms tested for stored XSS")
+        parser.add_argument("--stored-xss-max-revisit-pages", type=int, default=None,
+                            help="Maximum pages revisited after stored XSS submissions")
 
         # Reporting
         parser.add_argument("-o", "--output", default=None, help="Output report file")
         parser.add_argument("-f", "--format", choices=["html", "json", "xml"], default=None, help="Report format")
+        parser.add_argument("--dump-crawl", default=None, help="Write crawled pages/forms to JSON")
 
         # Payloads
         parser.add_argument("--xss-payloads", help="Custom XSS payloads file")
@@ -134,12 +166,18 @@ Examples:
             config_dict['timeout'] = args.timeout
         if args.max_contexts is not None:
             config_dict['max_contexts'] = args.max_contexts
+        if args.storage_state:
+            config_dict['storage_state'] = args.storage_state
+        if args.header:
+            config_dict['extra_headers'] = cls._parse_headers(args.header)
         if args.sql_timeout is not None:
             config_dict['sql_timeout'] = args.sql_timeout
         if args.output is not None:
             config_dict['output_report'] = args.output
         if args.format is not None:
             config_dict['report_format'] = args.format
+        if args.dump_crawl is not None:
+            config_dict['dump_crawl'] = args.dump_crawl
         if args.xss_payloads:
             config_dict['xss_payloads_file'] = args.xss_payloads
         if args.sqli_error_payloads:
@@ -158,6 +196,24 @@ Examples:
             config_dict['disable_sqli'] = args.no_sqli
         if args.no_csrf is not None:
             config_dict['disable_csrf'] = args.no_csrf
+        if args.safe:
+            config_dict['active_forms'] = False
+            config_dict['active_stored_xss'] = False
+            config_dict['active_csrf'] = False
+        if args.no_active_forms:
+            config_dict['active_forms'] = False
+        if args.no_stored_xss:
+            config_dict['active_stored_xss'] = False
+        if args.no_active_csrf:
+            config_dict['active_csrf'] = False
+        if args.dom_max_pages is not None:
+            config_dict['dom_max_pages'] = args.dom_max_pages
+        if args.xss_max_payloads_per_field is not None:
+            config_dict['xss_max_payloads_per_field'] = args.xss_max_payloads_per_field
+        if args.stored_xss_max_forms is not None:
+            config_dict['stored_xss_max_forms'] = args.stored_xss_max_forms
+        if args.stored_xss_max_revisit_pages is not None:
+            config_dict['stored_xss_max_revisit_pages'] = args.stored_xss_max_revisit_pages
 
         return cls(**config_dict)
 
@@ -175,6 +231,16 @@ Examples:
                 return json.load(f)
             else:
                 raise ValueError(f"Unsupported config file format: {path.suffix}")
+
+    @staticmethod
+    def _parse_headers(raw_headers: List[str]) -> Dict[str, str]:
+        headers = {}
+        for raw_header in raw_headers:
+            if ':' not in raw_header:
+                raise ValueError(f"Invalid header format: {raw_header}. Expected 'Name: value'")
+            name, value = raw_header.split(':', 1)
+            headers[name.strip()] = value.strip()
+        return headers
 
     def get_xss_payloads(self) -> List[str]:
         """Load XSS payloads from file, return defaults if file missing"""

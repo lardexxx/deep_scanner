@@ -4,6 +4,7 @@ XSS, SQLi, CSRF vulnerability scanner entrypoint.
 """
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -18,6 +19,18 @@ from scanner.reporter import Reporter
 from scanner.sqli_tester import SQLiTester
 from scanner.utils import ensure_payloads_exist
 from scanner.xss_tester import XSSTester
+
+
+def dump_crawl_results(path: str, pages, forms):
+    """Write crawl discovery output for real-site debugging."""
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "pages": pages,
+        "forms": [form.to_dict() for form in forms],
+    }
+    output_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    return output_path.absolute()
 
 
 async def main():
@@ -48,6 +61,17 @@ async def main():
         )
         pages, forms = await crawler.crawl()
         logger.info(f"Crawled {len(pages)} pages, found {len(forms)} forms")
+
+        if config.dump_crawl:
+            dump_path = dump_crawl_results(config.dump_crawl, pages, forms)
+            logger.info(f"Crawl dump saved to {dump_path}")
+
+        if config.extra_headers is None:
+            config.extra_headers = {}
+        cookie_header = await browser_mgr.cookie_header_for_url(config.target_url)
+        if cookie_header and "Cookie" not in config.extra_headers:
+            config.extra_headers["Cookie"] = cookie_header
+            logger.debug("Copied scan context cookies into HTTP testers")
 
         if not config.disable_xss:
             xss_tester = XSSTester(browser_mgr, logger, config)

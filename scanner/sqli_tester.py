@@ -13,6 +13,8 @@ from typing import List, Dict, Any, Optional, Tuple
 
 from bs4 import BeautifulSoup
 
+from scanner.models import FormField, FormInfo
+from scanner.request_builder import FormRequestBuilder, RequestTarget
 import logging
 
 
@@ -77,19 +79,22 @@ class SQLiTester:
         self.vulnerabilities: List[Dict[str, Any]] = []
         self.session: Optional[aiohttp.ClientSession] = None
         self.semaphore: Optional[asyncio.Semaphore] = None
+        self.request_builder = FormRequestBuilder()
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Get or create aiohttp session"""
         if not self.session:
+            headers = {
+                'User-Agent': self.config.user_agent
+            }
+            headers.update(getattr(self.config, "extra_headers", {}) or {})
             self.session = aiohttp.ClientSession(
-                headers={
-                    'User-Agent': self.config.user_agent
-                },
+                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=self.timeout + 5)
             )
         return self.session
 
-    async def test_all(self, pages: List[Dict[str, Any]], forms: List[Dict[str, Any]]):
+    async def test_all(self, pages: List[Dict[str, Any]], forms: List[FormInfo]):
         """
         Run SQLi tests on all discovered parameters
 
@@ -106,11 +111,17 @@ class SQLiTester:
 
         # Collect all test targets (URLs with GET parameters)
         get_targets = []
+        seen_get_targets = set()
         for page in pages:
             url = page['url']
             params = self._extract_get_params(url)
             if params:
-                get_targets.append((url, params))
+                parsed = urlparse(url)
+                for param_name in params:
+                    target_key = (parsed.scheme, parsed.netloc, parsed.path, param_name)
+                    if target_key not in seen_get_targets:
+                        seen_get_targets.add(target_key)
+                        get_targets.append((url, {param_name: params[param_name]}))
 
         self.logger.info(f"Testing {len(get_targets)} URLs with GET parameters")
 
@@ -118,19 +129,19 @@ class SQLiTester:
         tasks = [self._test_get_parameters(url, params) for url, params in get_targets]
         await asyncio.gather(*tasks)
 
-        # Test POST parameters from forms (only if they have text inputs)
-        post_targets = []
-        for form in forms:
-            if form['method'].lower() == 'post':
-                # Collect all text-like input names
-                text_inputs = [inp['name'] for inp in form['inputs']
-                               if inp['type'] in ['text', 'search', 'textarea', None]]
-                if text_inputs:
-                    post_targets.append((form['action'], text_inputs, form))
+        if getattr(self.config, "active_forms", True):
+            # Test parameters from forms using browser-like successful-control rules.
+            form_targets = []
+            for form in forms:
+                param_names = [field.name for field in form.fields if self._is_sqli_candidate(field)]
+                if param_names:
+                    form_targets.append((param_names, form))
 
-        self.logger.info(f"Testing {len(post_targets)} POST endpoints")
-        for action, param_names, form in post_targets:
-            await self._test_post_parameters(action, param_names, form)
+            self.logger.info(f"Testing {len(form_targets)} form endpoints")
+            for param_names, form in form_targets:
+                await self._test_form_parameters(param_names, form)
+        else:
+            self.logger.info("Skipping active form SQLi tests")
 
         await self.close()
         self.logger.info(f"SQLi testing completed. Found {len(self.vulnerabilities)} vulnerabilities")
@@ -301,46 +312,55 @@ class SQLiTester:
             self.logger.debug(f"Boolean-based test failed: {e}")
             return False, ""
 
-    async def _test_post_parameters(self, action_url: str, param_names: List[str], form_info: Dict[str, Any]):
-        """Test POST parameters for SQL injection"""
+    async def _test_form_parameters(self, param_names: List[str], form_info: FormInfo):
+        """Test form parameters for SQL injection."""
         for param_name in param_names:
             for payload in self.error_payloads[:5]:  # Limit payloads for performance
-                data = self._build_form_data(form_info, param_name, payload)
+                target = self.request_builder.build(form_info, overrides={param_name: payload})
 
-                is_vuln, proof = await self._test_post_error_based(action_url, data, param_name, payload)
+                is_vuln, proof = await self._test_form_error_based(target, param_name, payload)
                 if is_vuln:
                     self.vulnerabilities.append({
-                        'type': 'SQLi (Error-based - POST)',
-                        'url': action_url,
+                        'type': f"SQLi (Error-based - {target.method.upper()})",
+                        'url': target.url,
                         'parameter': param_name,
                         'payload': payload,
                         'proof': proof,
-                        'method': 'POST'
+                        'method': target.method.upper()
                     })
-                    self.logger.warning(f"POST SQLi found: {param_name} on {action_url}")
+                    self.logger.warning(f"Form SQLi found: {param_name} on {target.url}")
                     break
 
-    def _build_form_data(self, form_info: Dict[str, Any], inject_param: str, payload: str) -> Dict[str, str]:
+    def _build_form_data(self, form_info: FormInfo, inject_param: str, payload: str) -> Dict[str, str]:
         """Build form data with payload injected into specified parameter"""
-        data = {}
-        for inp in form_info['inputs']:
-            if inp['name'] == inject_param:
-                data[inp['name']] = payload
-            else:
-                data[inp['name']] = inp.get('value', 'test')
-        # Add hidden inputs
-        for hidden in form_info.get('hidden_inputs', []):
-            if hidden['name'] not in data:
-                data[hidden['name']] = hidden.get('value', '')
-        return data
+        target = self.request_builder.build(form_info, overrides={inject_param: payload})
+        return self.request_builder.data_as_dict(target.data)
 
-    async def _test_post_error_based(self, url: str, data: Dict[str, str], param: str, payload: str) -> Tuple[
+    def _is_sqli_candidate(self, field: FormField) -> bool:
+        if field.disabled or not field.name:
+            return False
+        if field.tag == "textarea":
+            return True
+        if field.tag == "select":
+            return True
+        return field.type in {
+            "text", "search", "email", "url", "tel", "password",
+            "hidden", "number",
+        }
+
+    async def _test_form_error_based(self, target: RequestTarget, param: str, payload: str) -> Tuple[
         bool, str]:
-        """Test POST request for error-based SQL injection"""
+        """Test a form-derived request for error-based SQL injection."""
         async with self.semaphore:
             try:
                 session = await self._get_session()
-                async with session.post(url, data=data, ssl=False) as response:
+                request_method = target.method.lower()
+                if request_method == "get":
+                    response_ctx = session.get(target.url, ssl=False)
+                else:
+                    response_ctx = session.request(request_method, target.url, data=target.data, ssl=False)
+
+                async with response_ctx as response:
                     text = await response.text()
 
                     for pattern in self.SQL_ERROR_PATTERNS:
@@ -349,8 +369,19 @@ class SQLiTester:
                             return True, f"SQL error: {error_snippet[:200]}"
                     return False, ""
             except Exception as e:
-                self.logger.debug(f"POST test failed: {e}")
+                self.logger.debug(f"Form SQLi test failed: {e}")
                 return False, ""
+
+    async def _test_post_error_based(self, url: str, data: Dict[str, str], param: str, payload: str) -> Tuple[
+        bool, str]:
+        """Backward-compatible POST error-based helper."""
+        target = RequestTarget(
+            url=url,
+            method="post",
+            enctype="application/x-www-form-urlencoded",
+            data=list(data.items()),
+        )
+        return await self._test_form_error_based(target, param, payload)
 
     def _extract_error_snippet(self, text: str, pattern: str) -> str:
         """Extract surrounding text around error pattern"""
