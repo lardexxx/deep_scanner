@@ -24,6 +24,7 @@ class Config:
     same_domain_only: bool = True
     respect_robots: bool = True
     crawl_delay: float = 0.5
+    render_wait_ms: int = 750
 
     # Browser
     headless: bool = True
@@ -92,6 +93,8 @@ Examples:
         parser.add_argument("--max-pages", type=int, default=None, help="Maximum pages to crawl (default: 100)")
         parser.add_argument("--no-same-domain", action="store_true", default=None, help="Allow crawling external domains")
         parser.add_argument("--crawl-delay", type=float, default=None, help="Delay between requests in seconds")
+        parser.add_argument("--render-wait-ms", type=int, default=None,
+                            help="Additional wait after page load before DOM extraction (ms)")
 
         # Browser
         parser.add_argument("--no-headless", action="store_true", default=None, help="Show browser window (disable headless)")
@@ -156,6 +159,8 @@ Examples:
             config_dict['same_domain_only'] = False
         if args.crawl_delay is not None:
             config_dict['crawl_delay'] = args.crawl_delay
+        if args.render_wait_ms is not None:
+            config_dict['render_wait_ms'] = args.render_wait_ms
         if args.no_headless:
             config_dict['headless'] = False
         if args.user_agent:

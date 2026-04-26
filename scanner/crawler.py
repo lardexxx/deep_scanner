@@ -1,6 +1,6 @@
 """
-Advanced web crawler using Playwright and BeautifulSoup
-Handles dynamic content, form extraction, robots.txt, and duplicate detection
+Advanced web crawler using Playwright.
+Handles dynamic content, form extraction, robots.txt, and duplicate detection.
 """
 
 import asyncio
@@ -9,7 +9,6 @@ from urllib.parse import urlparse, urljoin
 from typing import Set, List, Dict, Any, Optional, Tuple
 from datetime import datetime
 
-from bs4 import BeautifulSoup
 from playwright.async_api import Page, Error as PlaywrightError
 
 from scanner.browser_manager import BrowserManager
@@ -177,6 +176,7 @@ class Crawler:
         self.same_domain_only = config.same_domain_only
         self.respect_robots = config.respect_robots
         self.delay = config.crawl_delay
+        self.render_wait_ms = max(0, int(config.render_wait_ms))
         self.exclude_patterns = []  # Превращает каждый шаблон в “готовый поисковый шаблон”
 
         self.visited_urls: Set[str] = set() #множество обработанных url
@@ -269,21 +269,21 @@ class Crawler:
         start_time = datetime.now()
 
         try:
-            # Navigate with networkidle to ensure dynamic content loads
-            response = await page.goto(url, wait_until="networkidle", timeout=30000)
+            response = await page.goto(url, wait_until="load", timeout=30000)
             status = response.status if response else 0
+            if self.render_wait_ms:
+                await page.wait_for_timeout(self.render_wait_ms)
 
-            # Get page content
             html = await page.content()
-            soup = BeautifulSoup(html, 'lxml')
+            title = await page.title()
 
             # Store page info
             page_info = {
                 'url': url,
                 'depth': depth,
                 'status': status,
-                'title': soup.title.string.strip() if soup.title else '',
-                'content_length': len(html),
+                'title': self._safe_str(title).strip(),
+                'content_length': len(html), #длина html документа после рендера, а не исходного ответа
                 'crawl_time': start_time.isoformat()
             }
             self.pages.append(page_info)
@@ -294,7 +294,7 @@ class Crawler:
 
             # Extract links for further crawling
             if depth < self.max_depth:
-                await self._extract_links(soup, url, depth + 1, page)
+                await self._extract_links(url, depth + 1, page)
 
         except PlaywrightError as e:
             self.logger.warning(f"Playwright error on {url}: {e}")
@@ -432,46 +432,32 @@ class Crawler:
         value = str(value)
         return value or None
 
-    async def _extract_links(self, soup: BeautifulSoup, current_url: str, next_depth: int, page: Page):
-        """Extract all links from page and add to queue"""
+    async def _extract_links(self, current_url: str, next_depth: int, page: Page):
+        """Extract all links from the rendered DOM and add them to the queue."""
         links = set()
 
-        # Static links from href
-        for a in soup.find_all('a', href=True):
-            href = a['href'].strip()
-            if not href or href.startswith('#') or href.startswith('javascript:'):
-                continue
-
-            absolute_url = normalize_url(current_url, href)
-            if not absolute_url:
-                continue
-
-            # Filter by domain
-            if self.same_domain_only and not is_same_domain(absolute_url, self.base_url):
-                continue
-
-            # Remove fragments
-            absolute_url = clean_url(absolute_url)
-
-            if absolute_url not in self.visited_urls and absolute_url not in self.queued_urls:
-                links.add(absolute_url)
-
-        # Dynamic links via JavaScript (use Playwright to get all visible links)
         try:
             js_links = await page.evaluate('''
                 () => {
                     const links = Array.from(document.querySelectorAll('a[href]'));
-                    return links.map(a => a.href).filter(h => h && !h.startsWith('javascript:'));
+                    return links
+                        .map(a => a.href)
+                        .filter(h => h && !h.startsWith('javascript:') && !h.startsWith('#'));
                 }
             ''')
             for link in js_links:
-                if self.same_domain_only and not is_same_domain(link, self.base_url):
+                absolute_url = normalize_url(current_url, link)
+                if not absolute_url:
                     continue
-                link = clean_url(link)
-                if link not in self.visited_urls and link not in self.queued_urls:
-                    links.add(link)
-        except:
-            pass
+
+                if self.same_domain_only and not is_same_domain(absolute_url, self.base_url):
+                    continue
+
+                absolute_url = clean_url(absolute_url)
+                if absolute_url not in self.visited_urls and absolute_url not in self.queued_urls:
+                    links.add(absolute_url)
+        except Exception as e:
+            self.logger.debug(f"Failed to extract links via Playwright on {current_url}: {e}")
 
         # Add to queue in deterministic order; this matters when max_pages limits the crawl.
         for link in sorted(links):
