@@ -12,6 +12,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse, quote
 
+import aiohttp
 from playwright.async_api import (
     Dialog,
     Error as PlaywrightError,
@@ -113,54 +114,53 @@ class XSSTester:
         self.config = config
         self.vulnerabilities: List[Dict[str, Any]] = []
         self._seen_vulnerabilities = set()
+        self.session: Optional[aiohttp.ClientSession] = None
+        self.payload_limit = config.xss_max_payloads_per_field #default 4
+        self.active_payloads = self.payloads[:self.payload_limit]
 
-    @property
-    def active_payloads(self) -> List[str]:
-        limit = getattr(self.config, "xss_max_payloads_per_field", len(self.payloads))
-        if not limit or limit < 0:
-            return self.payloads
-        return self.payloads[:limit]
 
     async def test_all(self, pages: List[Dict[str, Any]], forms: List[FormInfo]):
-        if getattr(self.config, "disable_xss", False):
-            self.logger.info("XSS testing disabled by configuration")
-            return
+        try:
+            if self.config.disable_xss:
+                self.logger.info("XSS testing disabled by configuration")
+                return
 
-        self.logger.info(f"Starting XSS testing on {len(pages)} pages and {len(forms)} forms")
-        self.logger.info(
-            f"XSS payloads per field: {len(self.active_payloads)} "
-            f"(stored={'on' if getattr(self.config, 'active_stored_xss', True) else 'off'})"
-        )
+            stored_state = "on" if self.config.active_stored_xss else "off"
 
-        xss_timings: Dict[str, float] = {}
+            self.logger.info(f"Starting XSS testing on {len(pages)} pages and {len(forms)} forms")
+            self.logger.info(f"XSS payloads per field: {len(self.active_payloads)} (stored={stored_state})")
 
-        stage_start = perf_counter()
-        await self._test_reflected_get_parameters(pages)
-        xss_timings["reflected_get"] = perf_counter() - stage_start
-        self.logger.info(f"XSS reflected GET stage completed in {xss_timings['reflected_get']:.2f}s")
+            xss_timings: Dict[str, float] = {}
 
-        if getattr(self.config, "active_forms", True):
             stage_start = perf_counter()
-            await self._test_reflected_forms(forms)
-            xss_timings["reflected_forms"] = perf_counter() - stage_start
-            self.logger.info(f"XSS reflected form stage completed in {xss_timings['reflected_forms']:.2f}s")
-        else:
-            self.logger.info("Skipping active reflected form XSS tests")
+            await self._test_reflected_get_parameters(pages)
+            xss_timings["reflected_get"] = perf_counter() - stage_start
+            self.logger.info(f"XSS reflected GET stage completed in {xss_timings['reflected_get']:.2f}s")
 
-        if getattr(self.config, "active_stored_xss", True) and getattr(self.config, "active_forms", True):
             stage_start = perf_counter()
-            await self._test_stored_forms(forms, pages)
-            xss_timings["stored"] = perf_counter() - stage_start
-            self.logger.info(f"XSS stored stage completed in {xss_timings['stored']:.2f}s")
-        else:
-            self.logger.info("Skipping stored XSS form submissions")
+            await self._test_dom_xss(pages)
+            xss_timings["dom"] = perf_counter() - stage_start
+            self.logger.info(f"XSS DOM stage completed in {xss_timings['dom']:.2f}s")
 
-        stage_start = perf_counter()
-        await self._test_dom_xss(pages)
-        xss_timings["dom"] = perf_counter() - stage_start
-        self.logger.info(f"XSS DOM stage completed in {xss_timings['dom']:.2f}s")
+            if getattr(self.config, "active_forms", True):
+                stage_start = perf_counter()
+                await self._test_reflected_forms(forms)
+                xss_timings["reflected_forms"] = perf_counter() - stage_start
+                self.logger.info(f"XSS reflected form stage completed in {xss_timings['reflected_forms']:.2f}s")
+            else:
+                self.logger.info("Skipping active reflected form XSS tests")
 
-        self.logger.info(f"XSS testing completed. Found {len(self.vulnerabilities)} vulnerabilities")
+            if getattr(self.config, "active_stored_xss", True) and getattr(self.config, "active_forms", True):
+                stage_start = perf_counter()
+                await self._test_stored_forms(forms, pages)
+                xss_timings["stored"] = perf_counter() - stage_start
+                self.logger.info(f"XSS stored stage completed in {xss_timings['stored']:.2f}s")
+            else:
+                self.logger.info("Skipping stored XSS form submissions")
+
+            self.logger.info(f"XSS testing completed. Found {len(self.vulnerabilities)} vulnerabilities")
+        finally:
+            await self.close()
 
     async def _test_reflected_get_parameters(self, pages: List[Dict[str, Any]]):
         """Test URL query parameters for immediate reflected XSS."""
@@ -172,7 +172,7 @@ class XSSTester:
             if not params:
                 continue
 
-            context, page, dialog_state = await self._create_isolated_page()
+            context, page, dialog_state = await self._create_isolated_page() #распаковка картежа параметров страницы
             try:
                 for param_name in params:
                     target_key = (parsed.scheme, parsed.netloc, parsed.path, param_name)
@@ -319,14 +319,14 @@ class XSSTester:
             url = page_info["url"]
             for payload in dom_payloads[:max_payloads]:
                 tests = [
-                    ("location.search", self._url_with_dom_query(url, payload), None),
+                    ("location.search", self._url_with_dom_query(url, payload), {"baseline_url": url}),
                     ("location.hash", self._url_with_dom_hash(url, payload), None),
-                    ("location.pathname", self._url_with_dom_path(url, payload), None),
+                    ("location.pathname", self._url_with_dom_path(url, payload), {"baseline_url": url}),
                 ]
 
                 for source, test_url, setup in tests:
-                    is_vuln, proof = await self._test_dom_source(test_url, payload, source, setup)
-                    if is_vuln:
+                    classification, proof = await self._test_dom_source(test_url, payload, source, setup)
+                    if classification == "dom":
                         self._add_vulnerability(
                             "XSS (DOM-based)",
                             test_url,
@@ -338,26 +338,37 @@ class XSSTester:
                         if stop_after_first:
                             return
                         break
+                    if classification == "reflected":
+                        vuln_type, parameter = self._dom_reflection_metadata(source)
+                        self._add_vulnerability(
+                            vuln_type,
+                            test_url,
+                            parameter,
+                            payload,
+                            proof,
+                            "GET",
+                        )
+                        break
 
-                is_vuln, proof = await self._test_dom_source(
+                classification, proof = await self._test_dom_source(
                     url,
                     payload,
                     "window.name",
                     {"window_name": payload},
                 )
-                if is_vuln:
+                if classification == "dom":
                     self._add_vulnerability("XSS (DOM-based)", url, "window.name", payload, proof, "GET")
                     if stop_after_first:
                         return
                     continue
 
-                is_vuln, proof = await self._test_dom_source(
+                classification, proof = await self._test_dom_source(
                     url,
                     payload,
                     "localStorage/sessionStorage",
                     {"storage": payload},
                 )
-                if is_vuln:
+                if classification == "dom":
                     self._add_vulnerability(
                         "XSS (DOM-based)",
                         url,
@@ -370,13 +381,13 @@ class XSSTester:
                         return
                     continue
 
-                is_vuln, proof = await self._test_dom_source(
+                classification, proof = await self._test_dom_source(
                     url,
                     payload,
                     "postMessage",
                     {"post_message": payload},
                 )
-                if is_vuln:
+                if classification == "dom":
                     self._add_vulnerability("XSS (DOM-based)", url, "postMessage", payload, proof, "GET")
                     if stop_after_first:
                         return
@@ -414,7 +425,7 @@ class XSSTester:
             await self._submit_form(frame, form)
             await self._wait_for_page_settle(page)
 
-            proof = await self._detect_xss(page, payload, dialog_state, canary=canary)
+            _, proof = await self._detect_xss(page, payload, dialog_state, canary=canary)
             if proof:
                 return True, f"{xss_kind.capitalize()} form execution detected: {proof}"
 
@@ -521,7 +532,7 @@ class XSSTester:
             await self._prime_payload(page, payload)
             await page.goto(url, wait_until="domcontentloaded", timeout=8000)
             await self._wait_for_page_settle(page)
-            proof = await self._detect_xss(page, payload, dialog_state)
+            _, proof = await self._detect_xss(page, payload, dialog_state)
             if proof:
                 return True, f"{source}: {proof}"
             return False, ""
@@ -540,11 +551,16 @@ class XSSTester:
         payload: str,
         source: str,
         setup: Optional[Dict[str, str]],
-    ) -> Tuple[bool, str]:
+    ) -> Tuple[Optional[str], str]:
         context, page, dialog_state = await self._create_isolated_page()
 
         try:
             await self._prime_payload(page, payload)
+            raw_response_reflected = False
+
+            if self._source_is_server_visible(source):
+                baseline_url = setup.get("baseline_url") if setup else None
+                raw_response_reflected = await self._raw_response_reflects_payload(url, baseline_url, payload)
 
             if setup and "storage" in setup:
                 storage_payload = json.dumps(setup["storage"])
@@ -567,14 +583,18 @@ class XSSTester:
                 await page.evaluate("(value) => { window.postMessage(value, '*'); }", setup["post_message"])
 
             await self._wait_for_page_settle(page)
-            proof = await self._detect_xss(page, payload, dialog_state)
-            if proof:
-                return True, f"{source}: {proof}"
-            return False, ""
+            proof_kind, proof = await self._detect_xss(page, payload, dialog_state)
+            if proof_kind:
+                if raw_response_reflected:
+                    return "reflected", (
+                        f"{source}: server reflected payload in raw response before client-side execution"
+                    )
+                return "dom", f"{source}: {proof}"
+            return None, ""
 
         except Exception as e:
             self.logger.debug(f"DOM XSS test failed for {url} via {source}: {e}")
-            return False, ""
+            return None, ""
         finally:
             await self.browser.close_page(page)
             await self.browser.close_context(context)
@@ -626,9 +646,9 @@ class XSSTester:
         payload: str,
         dialog_state: Dict[str, Any],
         canary: Optional[str] = None,
-    ) -> str:
+    ) -> Tuple[Optional[str], str]:
         if dialog_state["triggered"]:
-            return f"dialog triggered: {dialog_state['message']}"
+            return "dialog", f"dialog triggered: {dialog_state['message']}"
 
         runtime_hits = await page.evaluate(
             """
@@ -639,20 +659,20 @@ class XSSTester:
             """
         )
         if runtime_hits.get("hits"):
-            return f"runtime marker hit: {runtime_hits['hits'][0]}"
+            return "runtime_marker", f"runtime marker hit: {runtime_hits['hits'][0]}"
         if runtime_hits.get("sinks"):
             sink = runtime_hits["sinks"][0]
-            return f"payload reached dangerous sink: {sink.get('sink')}"
+            return "sink", f"payload reached dangerous sink: {sink.get('sink')}"
 
         content = await page.content()
         if canary and canary in content:
-            return f"stored canary present in response: {canary}"
+            return "stored_canary", f"stored canary present in response: {canary}"
         if payload in content and ("<" in payload or ">" in payload):
             escaped_payload = payload.replace("<", "&lt;").replace(">", "&gt;")
             if escaped_payload not in content:
-                return "payload found unescaped in DOM"
+                return "dom_content", "payload found unescaped in DOM"
 
-        return ""
+        return None, ""
 
     async def _wait_for_page_settle(self, page: Page):
         try:
@@ -663,6 +683,59 @@ class XSSTester:
             await page.wait_for_timeout(150)
         except Exception:
             pass
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if not self.session:
+            headers = {"User-Agent": self.config.user_agent}
+            headers.update(getattr(self.config, "extra_headers", {}) or {})
+            timeout_ms = getattr(self.config, "timeout", 30000)
+            self.session = aiohttp.ClientSession(
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=max(5, int(timeout_ms / 1000) + 5)),
+            )
+        return self.session
+
+    async def _fetch_raw_response_body(self, url: str) -> str:
+        session = await self._get_session()
+        headers = {}
+        cookie_header = await self.browser.cookie_header_for_url(url)
+        if cookie_header:
+            headers["Cookie"] = cookie_header
+
+        async with session.get(
+            url,
+            headers=headers or None,
+            proxy=getattr(self.config, "proxy", None),
+            ssl=False,
+        ) as response:
+            return await response.text(errors="replace")
+
+    async def _raw_response_reflects_payload(
+        self,
+        url: str,
+        baseline_url: Optional[str],
+        payload: str,
+    ) -> bool:
+        test_body = await self._fetch_raw_response_body(url)
+        if payload not in test_body:
+            return False
+        if baseline_url and baseline_url != url:
+            baseline_body = await self._fetch_raw_response_body(baseline_url)
+            if payload in baseline_body:
+                return False
+        return True
+
+    @staticmethod
+    def _source_is_server_visible(source: str) -> bool:
+        return source in {"location.search", "location.pathname"}
+
+    @staticmethod
+    def _dom_reflection_metadata(source: str) -> Tuple[str, str]:
+        if source == "location.search":
+            return "XSS (Reflected - GET)", "xss_dom"
+        if source == "location.pathname":
+            return "XSS (Reflected - Path)", "path segment"
+        return "XSS (Reflected)", source
 
     async def _create_isolated_page(self) -> Tuple[Any, Page, Dict[str, Any]]:
         context = await self.browser.new_context_from_scan_state()
@@ -790,3 +863,8 @@ class XSSTester:
         self._seen_vulnerabilities.add(dedupe_key)
         self.vulnerabilities.append(vuln)
         self.logger.warning(f"{vuln_type} found: {parameter} on {url}")
+
+    async def close(self):
+        if self.session:
+            await self.session.close()
+            self.session = None

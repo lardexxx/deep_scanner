@@ -75,16 +75,6 @@ class BrowserManager:
 
     async def new_context(self, storage_state: Optional[Union[Dict, str]] = None,
                           extra_headers: Optional[Dict] = None) -> BrowserContext:
-        """
-        Create a new browser context (isolated session)
-
-        Args:
-            storage_state: Cookies/localStorage state to load
-            extra_headers: Additional HTTP headers to send with every request
-
-        Returns:
-            BrowserContext: New isolated context
-        """
         if not self.browser:
             await self.start()
 
@@ -111,6 +101,12 @@ class BrowserManager:
                 context_options["extra_http_headers"] = extra_headers
 
             context = await self.browser.new_context(**context_options)
+
+            await context.add_init_script("""
+                Object.defineProperty(navigator, 'webdriver', {
+                    get: () => undefined
+                });
+                """)
 
             # Set default timeout
             context.set_default_timeout(self.timeout)
@@ -173,14 +169,6 @@ class BrowserManager:
         try:
             page = await context.new_page()
             setattr(page, "_scanner_owned_context", context if owns_context else None)
-
-            # Additional stealth: override navigator.webdriver
-            await page.add_init_script("""
-                Object.defineProperty(navigator, 'webdriver', {
-                    get: () => undefined
-                });
-            """)
-
             return page
 
         except Exception as e:
@@ -237,35 +225,7 @@ class BrowserManager:
 
         self.logger.info("Browser closed")
 
-    async def screenshot(self, page: Page, path: str, full_page: bool = False):
-        """Take screenshot of a page (useful for evidence)"""
-        try:
-            await page.screenshot(path=path, full_page=full_page)
-            self.logger.debug(f"Screenshot saved to {path}")
-        except Exception as e:
-            self.logger.error(f"Failed to take screenshot: {e}")
 
-    async def get_page_content(self, url: str, wait_for_selector: Optional[str] = None) -> tuple[str, Page]:
-        """
-        Navigate to URL and return content with page object
-
-        Returns:
-            tuple: (html_content, page_object)
-        """
-        page = await self.new_page()
-        try:
-            await page.goto(url, wait_until="networkidle")
-
-            if wait_for_selector:
-                await page.wait_for_selector(wait_for_selector, timeout=self.timeout)
-
-            content = await page.content()
-            return content, page
-
-        except Exception as e:
-            await self.close_page(page)
-            self.logger.error(f"Failed to get page content for {url}: {e}")
-            raise
 
     def __enter__(self):
         """Context manager entry"""

@@ -10,7 +10,7 @@ import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from scanner.browser_manager import BrowserManager
 from scanner.config import Config
@@ -42,6 +42,8 @@ class VulnerableTestApp(BaseHTTPRequestHandler):
                 <a href="/stored-form">stored form</a>
                 <a href="/stored-view">stored view</a>
                 <a href="/dom">dom</a>
+                <a href="/dom-reflect?xss_dom=seed">dom reflect query</a>
+                <a href="/path-reflect">path reflect</a>
                 <a href="/sqli?id=1">sqli</a>
                 <a href="/csrf-form">csrf</a>
                 """
@@ -97,6 +99,14 @@ class VulnerableTestApp(BaseHTTPRequestHandler):
                 </script>
                 """
             )
+
+        if parsed.path == "/dom-reflect":
+            value = params.get("xss_dom", [""])[0]
+            return self._html(f"<h1>Reflect DOM probe</h1><div id='reflect-dom'>{value}</div>")
+
+        if parsed.path == "/path-reflect" or parsed.path.startswith("/path-reflect/"):
+            reflected_path = unquote(parsed.path[len("/path-reflect"):].lstrip("/"))
+            return self._html(f"<h1>Path reflect</h1><div id='path-reflect'>{reflected_path}</div>")
 
         if parsed.path == "/sqli":
             value = params.get("id", [""])[0]
@@ -179,9 +189,9 @@ async def run_e2e() -> Dict[str, int]:
     config.get_xss_payloads = lambda: ["<img src=x onerror=alert(1)>"]
     config.get_sqli_error_payloads = lambda: ["'"]
     config.get_sqli_time_payloads = lambda: ["' AND SLEEP(1)--"]
-    config.dom_max_pages = 1
+    config.dom_max_pages = 10
     config.dom_max_payloads = 1
-    config.dom_stop_after_first = True
+    config.dom_stop_after_first = False
 
     browser = BrowserManager(config)
     sqli_tester = None
@@ -216,13 +226,33 @@ async def run_e2e() -> Dict[str, int]:
         sqli_types = {v["type"] for v in sqli_tester.vulnerabilities}
         csrf_types = {v["type"] for v in csrf_tester.vulnerabilities}
 
-        assert summary["pages"] >= 7, summary
+        assert summary["pages"] >= 9, summary
         assert summary["forms"] >= 3, summary
         assert any("Reflected" in item for item in xss_types), xss_types
         assert any("DOM-based" in item for item in xss_types), xss_types
         assert any("Stored" in item for item in xss_types), xss_types
         assert any("SQLi" in item for item in sqli_types), sqli_types
         assert any("Missing anti-CSRF token" in item for item in csrf_types), csrf_types
+        assert any(
+            vuln["type"] == "XSS (Reflected - GET)"
+            and vuln["parameter"] == "xss_dom"
+            and "/dom-reflect" in vuln["url"]
+            for vuln in xss_tester.vulnerabilities
+        ), xss_tester.vulnerabilities
+        assert any(
+            vuln["type"] == "XSS (Reflected - Path)"
+            and vuln["parameter"] == "path segment"
+            and "/path-reflect/" in vuln["url"]
+            for vuln in xss_tester.vulnerabilities
+        ), xss_tester.vulnerabilities
+        assert not any(
+            vuln["type"] == "XSS (DOM-based)" and "/dom-reflect" in vuln["url"]
+            for vuln in xss_tester.vulnerabilities
+        ), xss_tester.vulnerabilities
+        assert not any(
+            vuln["type"] == "XSS (DOM-based)" and "/path-reflect/" in vuln["url"]
+            for vuln in xss_tester.vulnerabilities
+        ), xss_tester.vulnerabilities
 
         logger.info("E2E summary: %s", summary)
         return summary
